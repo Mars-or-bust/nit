@@ -1,4 +1,4 @@
-"""ULID-ish stable ids. Simplified: 48-bit timestamp + 80-bit random, Crockford base32."""
+"""ULID-ish stable ids. 48-bit timestamp + 80-bit random, Crockford base32."""
 from __future__ import annotations
 
 import os
@@ -21,9 +21,9 @@ def ulid() -> str:
     return _b32(ms, 10) + _b32(rand, 16)
 
 
-def session_id() -> str:
-    return "sess_" + ulid()
-
-
 def entry_id() -> str:
     return "nit_" + ulid()
+
+
+def prompt_id() -> str:
+    return "prm_" + ulid()

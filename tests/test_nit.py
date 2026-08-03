@@ -1,329 +1,301 @@
-"""End-to-end tests for nit: sessions, verbatim invariant, explain, find, confirm,
-status derivation, and post-commit hook (rename/delete)."""
+"""v2 tests: storage, anchor ladder, revert detection, injection, hooks."""
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
 
-from nit import api, index as index_mod, store
-from nit.config import write_default_config
-from nit.hooks import run_post_commit
+from nit.anchor import make_anchor, normalize, normalized_hash, resolve, python_defs
+from nit.hooks import handle_post_tool_use, handle_pre_tool_use
+from nit.ids import entry_id, prompt_id
+from nit.inject import build_block
+from nit.models import Anchor, Entry, Prompt, now_iso
+from nit.paths import entries_dir, nit_dir, prompts_dir
+from nit.revert import detect_reintroduction, find_active_reverted_on_range
+from nit.store import append_entry, entries_for_file, save_prompt
 
 
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
-    root = tmp_path
-    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
-    subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.com"], check=True)
-    subprocess.run(["git", "-C", str(root), "config", "user.name", "T"], check=True)
-    (root / ".nit").mkdir()
-    (root / ".nit" / "sessions").mkdir()
-    write_default_config(root)
-    return root
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".nit").mkdir()
+    entries_dir(tmp_path).mkdir(parents=True, exist_ok=True)
+    prompts_dir(tmp_path).mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
 
 
-def _git(root: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(root), *args], check=True)
+# ── storage ────────────────────────────────────────────────────────────────
 
-
-HUMAN = {"kind": "human", "id": "user@example.com"}
-AGENT = {"kind": "agent", "id": "claude-opus-4-7"}
-
-
-def test_session_start_and_verbatim(repo: Path) -> None:
-    sess = api.session_start(
-        repo, "Add rate limiting to login and a password strength check", HUMAN
+def test_append_and_read_entry(repo: Path) -> None:
+    e = Entry(
+        id=entry_id(),
+        prompt_id=prompt_id(),
+        kind="decision",
+        file="src/foo.py",
+        text="do the thing",
+        anchor=Anchor(type="file"),
+        created_by="harness",
+        created_at=now_iso(),
     )
-    assert sess.id.startswith("sess_")
+    append_entry(repo, e)
+    got = entries_for_file(repo, "src/foo.py")
+    assert len(got) == 1
+    assert got[0].id == e.id
+    assert got[0].text == "do the thing"
 
-    # human entry: verbatim must be a substring of the utterance
-    e = api.record(
-        repo,
-        session_id_=sess.id,
-        text="Add rate limiting to login",
-        text_source="verbatim",
-        created_by=HUMAN,
+
+def test_prompt_save_load(repo: Path) -> None:
+    p = Prompt(id=prompt_id(), text="build v2", created_by="ben", created_at=now_iso())
+    saved = save_prompt(repo, p)
+    assert saved.exists()
+    data = json.loads(saved.read_text())
+    assert data["id"] == p.id and data["text"] == "build v2"
+
+
+# ── anchor ladder ──────────────────────────────────────────────────────────
+
+PY_SOURCE = b"""\
+def foo(x):
+    return x + 1
+
+class Bar:
+    def baz(self):
+        return 42
+"""
+
+
+def test_python_defs_finds_nested() -> None:
+    defs = {p for p, _ in python_defs(PY_SOURCE)}
+    assert "foo" in defs
+    assert "Bar" in defs
+    assert "Bar.baz" in defs
+
+
+def test_make_anchor_prefers_ast_for_python() -> None:
+    i = PY_SOURCE.index(b"return x + 1")
+    a = make_anchor("m.py", PY_SOURCE, (i, i + len(b"return x + 1")))
+    assert a.type == "ast"
+    assert a.node_path == "foo"
+
+
+def test_make_anchor_falls_back_to_hash_for_nonpython() -> None:
+    src = b"line1\nline2\nline3\n"
+    a = make_anchor("readme.txt", src, (0, 5))
+    assert a.type == "hash"
+
+
+def test_resolve_ok_after_no_change() -> None:
+    i = PY_SOURCE.index(b"return x + 1")
+    a = make_anchor("m.py", PY_SOURCE, (i, i + len(b"return x + 1")))
+    r = resolve(a, PY_SOURCE)
+    assert r["status"] == "ok"
+
+
+def test_resolve_ast_after_body_edit_is_drifted_not_orphaned() -> None:
+    i = PY_SOURCE.index(b"return x + 1")
+    a = make_anchor("m.py", PY_SOURCE, (i, i + len(b"return x + 1")))
+    edited = PY_SOURCE.replace(b"return x + 1", b"return x + 99")
+    r = resolve(a, edited)
+    assert r["status"] == "drifted"
+    assert r["byte_range"] is not None
+    assert b"def foo" in edited[r["byte_range"][0] : r["byte_range"][0] + 20]
+
+
+def test_resolve_orphaned_when_symbol_removed() -> None:
+    i = PY_SOURCE.index(b"return x + 1")
+    a = make_anchor("m.py", PY_SOURCE, (i, i + len(b"return x + 1")))
+    stripped = b"class Bar:\n    def baz(self):\n        return 42\n"
+    r = resolve(a, stripped)
+    assert r["status"] == "orphaned"
+    assert r["byte_range"] is None
+
+
+def test_resolve_hash_recovers_after_move() -> None:
+    src = b"one\n\ntwo\n\nthree\n"
+    a = make_anchor("t.txt", src, (0, 3))
+    moved = b"prefix\n\none\n\ntwo\n"
+    r = resolve(a, moved)
+    assert r["status"] == "drifted"
+    assert moved[r["byte_range"][0]:r["byte_range"][1]] == b"one"
+
+
+# ── normalization / revert ─────────────────────────────────────────────────
+
+def test_normalize_collapses_inter_token_ws() -> None:
+    assert normalize("x =    1") == normalize("x = 1")
+
+
+def test_revert_detection_fires_on_reintroduction(repo: Path) -> None:
+    file_rel = "src/m.py"
+    pid = prompt_id()
+    body = "print('hello')"
+    e1 = Entry(
+        id=entry_id(), prompt_id=pid, kind="decision", file=file_rel,
+        text="add greeting", anchor=Anchor(type="file"),
+        created_by="harness", created_at=now_iso(),
+        normalized_hash=normalized_hash(body),
     )
-    assert e.id.startswith("nit_")
-
-    # non-substring is rejected
-    with pytest.raises(api.ApiError):
-        api.record(
-            repo,
-            session_id_=sess.id,
-            text="Add SSO",  # not in utterance
-            text_source="verbatim",
-            created_by=HUMAN,
-        )
-
-
-def test_agent_record_with_anchor_and_explain(repo: Path) -> None:
-    (repo / "src").mkdir()
-    src = repo / "src" / "app.py"
-    src.write_text("def foo():\n    return 1\n\ndef bar():\n    return 2\n")
-    sess = api.session_start(repo, "Add foo function", HUMAN)
-    top = api.record(
-        repo, session_id_=sess.id, text="Add foo function", text_source="verbatim", created_by=HUMAN
+    e2 = Entry(
+        id=entry_id(), prompt_id=pid, kind="decision", file=file_rel,
+        text="remove greeting", anchor=Anchor(type="file"),
+        created_by="harness", created_at=now_iso(),
+        supersedes=[e1.id],
     )
-    sub = api.record(
-        repo,
-        session_id_=sess.id,
-        text="implemented foo() returning constant 1",
-        text_source="authored",
-        created_by=AGENT,
-        anchor={"file": "src/app.py", "range": {"start": 1, "end": 2}},
-        parent_id=top.id,
+    append_entry(repo, e1)
+    append_entry(repo, e2)
+    hits = detect_reintroduction(repo, file_rel, [body])
+    assert len(hits) == 1
+    assert hits[0].id == e1.id
+
+
+def test_revert_detection_no_false_positive_without_supersede(repo: Path) -> None:
+    file_rel = "src/m.py"
+    e1 = Entry(
+        id=entry_id(), prompt_id=prompt_id(), kind="decision", file=file_rel,
+        text="add greeting", anchor=Anchor(type="file"),
+        created_by="harness", created_at=now_iso(),
+        normalized_hash=normalized_hash("print('hello')"),
     )
-    assert sub.anchor is not None and sub.anchor.content_hash.startswith("sha256:")
-
-    out = api.explain(repo, "src/app.py", 1, 2)
-    assert out["chain"], out
-    assert out["chain"][0]["status"] == "canonical"
-    # parent walk should include the top-level human entry
-    parents = out["chain"][0]["parents"]
-    assert parents and parents[0]["id"] == top.id
+    append_entry(repo, e1)
+    assert detect_reintroduction(repo, file_rel, ["print('hello')"]) == []
 
 
-def test_cross_session_parent_rejected(repo: Path) -> None:
-    s1 = api.session_start(repo, "one", HUMAN)
-    s2 = api.session_start(repo, "two", HUMAN)
-    p = api.record(
-        repo, session_id_=s1.id, text="one", text_source="verbatim", created_by=HUMAN
+def test_find_active_reverted_overlaps_range(repo: Path) -> None:
+    file_rel = "src/m.py"
+    rev = Entry(
+        id=entry_id(), prompt_id=prompt_id(), kind="reverted", file=file_rel,
+        text="don't put this back", anchor=Anchor(type="hash", byte_range=(10, 40)),
+        created_by="harness", created_at=now_iso(),
     )
-    with pytest.raises(api.ApiError):
-        api.record(
-            repo,
-            session_id_=s2.id,
-            text="two",
-            text_source="verbatim",
-            created_by=HUMAN,
-            parent_id=p.id,
-        )
+    append_entry(repo, rev)
+    assert [e.id for e in find_active_reverted_on_range(repo, file_rel, (30, 50))] == [rev.id]
+    assert find_active_reverted_on_range(repo, file_rel, (100, 120)) == []
+    assert find_active_reverted_on_range(repo, file_rel, None) == []
 
 
-def test_confirm_flow(repo: Path) -> None:
-    (repo / "f.py").write_text("x = 1\ny = 2\n")
-    sess = api.session_start(repo, "use sliding window. yes, use sliding window", HUMAN)
-    agent_entry = api.record(
-        repo,
-        session_id_=sess.id,
-        text="proposal: use sliding window rate limiter",
-        text_source="authored",
-        created_by=AGENT,
-        anchor={"file": "f.py", "range": {"start": 1, "end": 2}},
+# ── injection block ────────────────────────────────────────────────────────
+
+def test_build_block_empty_when_no_entries(repo: Path) -> None:
+    assert build_block(repo, "src/nope.py", b"whatever") == ""
+
+
+def test_build_block_ranks_reverted_first(repo: Path) -> None:
+    file_rel = "src/m.py"
+    src = b"x = 1\n"
+    dec = Entry(
+        id=entry_id(), prompt_id=prompt_id(), kind="decision", file=file_rel,
+        text="normal decision", anchor=Anchor(type="hash", content_hash="sha256:x", byte_range=(0, 5)),
+        created_by="h", created_at="2026-01-01T00:00:00Z",
     )
-    confirmed = api.confirm(
-        repo, agent_entry.id, sess.id, "yes, use sliding window"
+    rev = Entry(
+        id=entry_id(), prompt_id=prompt_id(), kind="reverted", file=file_rel,
+        text="do not reintroduce", anchor=Anchor(type="hash", content_hash="sha256:y", byte_range=(0, 5)),
+        created_by="h", created_at="2026-01-02T00:00:00Z",
     )
-    assert confirmed.confirmed_by is not None
-    assert confirmed.confirmed_by.utterance_span == "yes, use sliding window"
-
-    # set-once
-    with pytest.raises(api.ApiError):
-        api.confirm(repo, agent_entry.id, sess.id, "yes, use sliding window")
+    append_entry(repo, dec)
+    append_entry(repo, rev)
+    block = build_block(repo, file_rel, src)
+    assert block.index("do not reintroduce") < block.index("normal decision")
 
 
-def test_confirm_rejects_non_verbatim_and_non_agent(repo: Path) -> None:
-    (repo / "f.py").write_text("x = 1\n")
-    sess = api.session_start(repo, "only this text", HUMAN)
-    human_entry = api.record(
-        repo,
-        session_id_=sess.id,
-        text="only this text",
-        text_source="verbatim",
-        created_by=HUMAN,
-        anchor={"file": "f.py", "range": {"start": 1, "end": 1}},
+def test_build_block_respects_budget(repo: Path) -> None:
+    file_rel = "src/m.py"
+    src = b"z"
+    long_text = "x" * 500
+    for _ in range(50):
+        append_entry(repo, Entry(
+            id=entry_id(), prompt_id=prompt_id(), kind="decision", file=file_rel,
+            text=long_text, anchor=Anchor(type="file"),
+            created_by="h", created_at=now_iso(),
+        ))
+    block = build_block(repo, file_rel, src)
+    assert len(block) <= 2200
+    assert "more" in block
+
+
+# ── hooks ──────────────────────────────────────────────────────────────────
+
+def test_pre_edit_blocks_without_rationale(repo: Path) -> None:
+    (repo / "a.py").write_text("x = 1\n")
+    payload = {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": str(repo / "a.py"), "old_string": "x = 1", "new_string": "x = 2"},
+        "messages": [{"role": "assistant", "content": "just doing the thing"}],
+    }
+    result = handle_pre_tool_use(payload)
+    assert result["decision"] == "block"
+    assert "rationale" in result["reason"].lower()
+
+
+def test_pre_edit_allows_with_rationale(repo: Path) -> None:
+    (repo / "a.py").write_text("x = 1\n")
+    payload = {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": str(repo / "a.py"), "old_string": "x = 1", "new_string": "x = 2"},
+        "messages": [{"role": "assistant", "content": "<nit-rationale>bump to two</nit-rationale>"}],
+    }
+    result = handle_pre_tool_use(payload)
+    assert result["decision"] == "allow"
+
+
+def test_pre_edit_blocks_reverted_range_without_override(repo: Path) -> None:
+    (repo / "a.py").write_text("x = 1\n")
+    src = (repo / "a.py").read_bytes()
+    old = "x = 1"
+    i = src.find(old.encode())
+    rev = Entry(
+        id=entry_id(), prompt_id=prompt_id(), kind="reverted", file="a.py",
+        text="stop putting x=1 back", anchor=Anchor(type="hash", byte_range=(i, i + len(old))),
+        created_by="harness", created_at=now_iso(),
     )
-    with pytest.raises(api.ApiError):
-        api.confirm(repo, human_entry.id, sess.id, "only this text")
+    append_entry(repo, rev)
+    payload = {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": str(repo / "a.py"), "old_string": old, "new_string": "x = 1  # again"},
+        "messages": [{"role": "assistant", "content": "<nit-rationale>fine reason</nit-rationale>"}],
+    }
+    result = handle_pre_tool_use(payload)
+    assert result["decision"] == "block"
+    assert "previously reverted" in result["reason"]
 
-    agent_entry = api.record(
-        repo,
-        session_id_=sess.id,
-        text="proposal",
-        text_source="authored",
-        created_by=AGENT,
-        anchor={"file": "f.py", "range": {"start": 1, "end": 1}},
+
+def test_pre_edit_reverted_range_passes_with_override(repo: Path) -> None:
+    (repo / "a.py").write_text("x = 1\n")
+    src = (repo / "a.py").read_bytes()
+    old = "x = 1"
+    i = src.find(old.encode())
+    rev = Entry(
+        id=entry_id(), prompt_id=prompt_id(), kind="reverted", file="a.py",
+        text="stop", anchor=Anchor(type="hash", byte_range=(i, i + len(old))),
+        created_by="harness", created_at=now_iso(),
     )
-    with pytest.raises(api.ApiError):
-        api.confirm(repo, agent_entry.id, sess.id, "not in utterance")
+    append_entry(repo, rev)
+    payload = {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": str(repo / "a.py"), "old_string": old, "new_string": "x = 1  # again"},
+        "messages": [{"role": "assistant", "content": "<nit-override>compliance requires it now</nit-override>"}],
+    }
+    result = handle_pre_tool_use(payload)
+    assert result["decision"] == "allow"
 
 
-def test_status_derivation_supersedes_and_confirmed_precedence(repo: Path) -> None:
-    (repo / "f.py").write_text("a\nb\nc\n")
-    sess = api.session_start(repo, "confirmed", HUMAN)
-    old = api.record(
-        repo,
-        session_id_=sess.id,
-        text="old approach",
-        text_source="authored",
-        created_by=AGENT,
-        anchor={"file": "f.py", "range": {"start": 1, "end": 3}},
-    )
-    api.confirm(repo, old.id, sess.id, "confirmed")
-
-    # A later *unconfirmed* agent decision conflicting with a confirmed entry
-    # should not silently supersede it.
-    new = api.record(
-        repo,
-        session_id_=sess.id,
-        text="new approach",
-        text_source="authored",
-        created_by=AGENT,
-        anchor={"file": "f.py", "range": {"start": 1, "end": 3}},
-    )
-    out = api.explain(repo, "f.py", 1, 3)
-    statuses = {c["entry"]["id"]: c["status"] for c in out["chain"]}
-    assert statuses[old.id] == "canonical"
-    assert statuses[new.id] == "canonical"  # not superseding a confirmed peer
-
-    # Explicit supersedes overrides
-    _ = api.record(
-        repo,
-        session_id_=sess.id,
-        text="explicit replacement",
-        text_source="authored",
-        created_by=AGENT,
-        anchor={"file": "f.py", "range": {"start": 1, "end": 3}},
-        supersedes=[old.id],
-    )
-    out2 = api.explain(repo, "f.py", 1, 3)
-    statuses2 = {c["entry"]["id"]: c["status"] for c in out2["chain"]}
-    assert statuses2[old.id] == "superseded"
-
-
-def test_find_substring_and_filter(repo: Path) -> None:
-    (repo / "a.py").write_text("aaa\n")
-    sess = api.session_start(repo, "matchme in utterance", HUMAN)
-    api.record(
-        repo,
-        session_id_=sess.id,
-        text="matchme in utterance",
-        text_source="verbatim",
-        created_by=HUMAN,
-        anchor={"file": "a.py", "range": {"start": 1, "end": 1}},
-    )
-    api.record(
-        repo,
-        session_id_=sess.id,
-        text="some agent commentary about matchme",
-        text_source="authored",
-        created_by=AGENT,
-        anchor={"file": "a.py", "range": {"start": 1, "end": 1}},
-    )
-    all_hits = api.find(repo, "matchme")
-    assert len(all_hits) == 2
-    only_human = api.find(repo, "matchme", author_kind="human")
-    assert len(only_human) == 1
-    assert only_human[0]["created_by"]["kind"] == "human"
-
-
-def test_session_append_extends_corpus(repo: Path) -> None:
-    sess = api.session_start(repo, "first message", HUMAN)
-    with pytest.raises(api.ApiError):
-        api.record(
-            repo,
-            session_id_=sess.id,
-            text="second bit",
-            text_source="verbatim",
-            created_by=HUMAN,
-        )
-    api.session_append(repo, sess.id, "second bit added later", HUMAN)
-    e = api.record(
-        repo,
-        session_id_=sess.id,
-        text="second bit",
-        text_source="verbatim",
-        created_by=HUMAN,
-    )
-    assert e.session_id == sess.id
-
-
-def test_post_commit_stamps_and_rename(repo: Path) -> None:
-    src = repo / "app.py"
-    src.write_text("line1\nline2\n")
-    _git(repo, "add", "app.py")
-    _git(repo, "commit", "-q", "-m", "init")
-
-    sess = api.session_start(repo, "app change", HUMAN)
-    api.record(
-        repo,
-        session_id_=sess.id,
-        text="app change",
-        text_source="verbatim",
-        created_by=HUMAN,
-        anchor={"file": "app.py", "range": {"start": 1, "end": 2}},
-    )
-    # Add the sidecar and session to git so subsequent commits touch source only
-    _git(repo, "add", ".nit")
-    _git(repo, "commit", "-q", "-m", "nit")
-
-    res = run_post_commit(repo)
-    assert res["head"]
-    # entry should now have introduced_at_commit and anchor.commit_snapshot set
-    entries = store.iter_entries_for_file(repo, "app.py")
-    assert entries and entries[0].anchor.commit_snapshot == res["head"]
-
-    # Rename the source file via git mv
-    _git(repo, "mv", "app.py", "renamed.py")
-    _git(repo, "commit", "-q", "-m", "rename")
-    run_post_commit(repo)
-    # sidecar should have moved and entries retargeted
-    old_sc = repo / ".nit" / "app.py.jsonl"
-    new_sc = repo / ".nit" / "renamed.py.jsonl"
-    assert not old_sc.exists()
-    assert new_sc.exists()
-    entries = store.read_sidecar(new_sc)
-    assert entries and entries[0].anchor.file == "renamed.py"
-
-
-def test_post_commit_delete_orphans(repo: Path) -> None:
-    src = repo / "gone.py"
-    src.write_text("x\n")
-    _git(repo, "add", "gone.py")
-    _git(repo, "commit", "-q", "-m", "init")
-    sess = api.session_start(repo, "orphan this", HUMAN)
-    api.record(
-        repo,
-        session_id_=sess.id,
-        text="orphan this",
-        text_source="verbatim",
-        created_by=HUMAN,
-        anchor={"file": "gone.py", "range": {"start": 1, "end": 1}},
-    )
-    _git(repo, "add", ".nit")
-    _git(repo, "commit", "-q", "-m", "nit")
-    src.unlink()
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "delete")
-    run_post_commit(repo)
-    entries = store.iter_entries_for_file(repo, "gone.py")
-    assert entries and entries[0].orphaned is True
-
-
-def test_drifted_anchor_updates_range(repo: Path) -> None:
-    src = repo / "d.py"
-    src.write_text("A\nB\nC\n")
-    _git(repo, "add", "d.py")
-    _git(repo, "commit", "-q", "-m", "init")
-    sess = api.session_start(repo, "drift", HUMAN)
-    api.record(
-        repo,
-        session_id_=sess.id,
-        text="drift",
-        text_source="verbatim",
-        created_by=HUMAN,
-        anchor={"file": "d.py", "range": {"start": 2, "end": 2}},
-    )
-    _git(repo, "add", ".nit")
-    _git(repo, "commit", "-q", "-m", "nit")
-    src.write_text("prelude\nA\nB\nC\n")  # B moved from 2 to 3
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "shift")
-    run_post_commit(repo)
-    entries = store.iter_entries_for_file(repo, "d.py")
-    assert entries and entries[0].anchor.range == {"start": 3, "end": 3}
-    assert entries[0].orphaned is False
+def test_post_edit_writes_decision(repo: Path) -> None:
+    (repo / "a.py").write_text("def foo():\n    return 2\n")
+    payload = {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": str(repo / "a.py"), "old_string": "return 1", "new_string": "return 2"},
+        "messages": [
+            {"role": "user", "content": "bump return to 2"},
+            {"role": "assistant", "content": "<nit-rationale>callers expect 2 now</nit-rationale>"},
+        ],
+        "tool_result": {"is_error": False},
+    }
+    handle_post_tool_use(payload)
+    entries = entries_for_file(repo, "a.py")
+    assert len(entries) == 1
+    assert entries[0].kind == "decision"
+    assert entries[0].text == "callers expect 2 now"
+    assert entries[0].anchor.type == "ast"
+    assert entries[0].anchor.node_path == "foo"

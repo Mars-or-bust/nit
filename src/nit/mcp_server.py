@@ -1,193 +1,78 @@
-"""MCP server exposing nit's write and read tools over stdio.
+"""Minimal MCP server. One tool: nit.override.
 
-Uses the low-level `mcp` python package.
+Everything else (record/explain/find/list/confirm/session.*) is deleted from
+the agent surface. Humans debug via `nit show` / `nit find` on the CLI.
 """
 from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from typing import Any
 
-from . import api
+from . import metrics
+from .ids import entry_id
+from .models import Anchor, Entry, now_iso
 from .paths import find_repo_root
-
-
-def _repo() -> Path:
-    return find_repo_root()
+from .store import append_entry
 
 
 def _tool_defs() -> list[dict[str, Any]]:
-    """The tool surface defined by the spec (§7.2)."""
     return [
         {
-            "name": "nit.session.start",
-            "description": "Create a new session bundling entries that originate from one human query. Returns session_id.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "raw_utterance": {"type": "string"},
-                    "created_by": {
-                        "type": "object",
-                        "properties": {
-                            "kind": {"enum": ["human", "agent"]},
-                            "id": {"type": "string"},
-                        },
-                        "required": ["kind", "id"],
-                    },
-                },
-                "required": ["raw_utterance", "created_by"],
-            },
-        },
-        {
-            "name": "nit.session.append",
-            "description": "Append a human utterance to an existing session. Extends the verbatim corpus.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "session_id": {"type": "string"},
-                    "utterance": {"type": "string"},
-                    "created_by": {
-                        "type": "object",
-                        "properties": {
-                            "kind": {"enum": ["human", "agent"]},
-                            "id": {"type": "string"},
-                        },
-                        "required": ["kind", "id"],
-                    },
-                },
-                "required": ["session_id", "utterance", "created_by"],
-            },
-        },
-        {
-            "name": "nit.record",
-            "description": "Append a provenance entry. Human entries must quote the session utterance verbatim.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "session_id": {"type": "string"},
-                    "text": {"type": "string"},
-                    "text_source": {"enum": ["verbatim", "authored"]},
-                    "created_by": {"type": "object"},
-                    "anchor": {"type": ["object", "null"]},
-                    "parent_id": {"type": ["string", "null"]},
-                    "supersedes": {"type": "array", "items": {"type": "string"}},
-                    "reverts": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["session_id", "text", "text_source", "created_by"],
-            },
-        },
-        {
-            "name": "nit.explain",
-            "description": "Bottom-up lookup: return provenance chains for a file line or range.",
+            "name": "nit.override",
+            "description": (
+                "Acknowledge a blocked edit against a previously reverted range. "
+                "Records the justification and permits the follow-up edit."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": {"type": "string"},
-                    "line_start": {"type": "integer"},
-                    "line_end": {"type": ["integer", "null"]},
-                    "mode": {"enum": ["current", "full"]},
+                    "justification": {"type": "string", "minLength": 1},
+                    "prior_entry_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
                 },
-                "required": ["file", "line_start"],
+                "required": ["file", "justification"],
             },
-        },
-        {
-            "name": "nit.find",
-            "description": "Top-down search: substring match over entry text with optional filters.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "author_kind": {"enum": ["human", "agent"]},
-                    "file": {"type": "string"},
-                    "orphaned": {"type": "boolean"},
-                    "limit": {"type": "integer"},
-                },
-                "required": ["query"],
-            },
-        },
-        {
-            "name": "nit.confirm",
-            "description": "Elevate an agent entry with a verbatim human confirmation.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "entry_id": {"type": "string"},
-                    "session_id": {"type": "string"},
-                    "utterance_span": {"type": "string"},
-                },
-                "required": ["entry_id", "session_id", "utterance_span"],
-            },
-        },
-        {
-            "name": "nit.list",
-            "description": "Enumerate all entries anchored in a file.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"file": {"type": "string"}},
-                "required": ["file"],
-            },
-        },
+        }
     ]
 
 
+def _override(args: dict[str, Any]) -> dict[str, Any]:
+    root = find_repo_root()
+    file_rel = args["file"]
+    e = Entry(
+        id=entry_id(),
+        prompt_id=args.get("prompt_id", "prm_manual"),
+        kind="decision",
+        file=file_rel,
+        text=f"override: {args['justification']}",
+        anchor=Anchor(type="file"),
+        created_by=args.get("created_by", "agent"),
+        created_at=now_iso(),
+        rationale_source="user",
+        supersedes=list(args.get("prior_entry_ids") or []),
+    )
+    append_entry(root, e)
+    metrics.record(root, "override_accepted", file=file_rel, entry_id=e.id)
+    return {"ok": True, "entry_id": e.id}
+
+
 def _dispatch(name: str, args: dict[str, Any]) -> Any:
-    root = _repo()
-    if name == "nit.session.start":
-        return api.session_start(root, args["raw_utterance"], args["created_by"]).to_dict()
-    if name == "nit.session.append":
-        return api.session_append(
-            root, args["session_id"], args["utterance"], args["created_by"]
-        ).to_dict()
-    if name == "nit.record":
-        e = api.record(
-            root,
-            session_id_=args["session_id"],
-            text=args["text"],
-            text_source=args["text_source"],
-            created_by=args["created_by"],
-            anchor=args.get("anchor"),
-            parent_id=args.get("parent_id"),
-            supersedes=args.get("supersedes"),
-            reverts=args.get("reverts"),
-        )
-        return e.to_dict()
-    if name == "nit.explain":
-        return api.explain(
-            root,
-            args["file"],
-            args["line_start"],
-            args.get("line_end"),
-            mode=args.get("mode", "current"),
-        )
-    if name == "nit.find":
-        return api.find(
-            root,
-            args["query"],
-            author_kind=args.get("author_kind"),
-            file=args.get("file"),
-            orphaned=args.get("orphaned"),
-            limit=int(args.get("limit", 100)),
-        )
-    if name == "nit.confirm":
-        return api.confirm(
-            root, args["entry_id"], args["session_id"], args["utterance_span"]
-        ).to_dict()
-    if name == "nit.list":
-        return api.list_file(root, args["file"])
-    raise api.ApiError(f"unknown tool: {name}")
+    if name == "nit.override":
+        return _override(args)
+    raise ValueError(f"unknown tool: {name}")
 
 
 def run_stdio() -> None:
-    """Serve MCP over stdio using the `mcp` low-level server."""
     try:
         from mcp.server import Server
         from mcp.server.stdio import stdio_server
         from mcp.types import TextContent, Tool
     except ImportError as ex:  # pragma: no cover
-        raise SystemExit(
-            "mcp package not installed. Install with: pip install 'mcp>=1.0'"
-        ) from ex
+        raise SystemExit("mcp package not installed") from ex
 
     server: Server = Server("nit")
 
@@ -199,8 +84,8 @@ def run_stdio() -> None:
     async def _call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         try:
             result = _dispatch(name, arguments or {})
-        except api.ApiError as ex:
-            return [TextContent(type="text", text=json.dumps({"error": str(ex)}))]
+        except Exception as ex:
+            result = {"error": str(ex)}
         return [TextContent(type="text", text=json.dumps(result, default=str))]
 
     async def _run() -> None:

@@ -1,9 +1,13 @@
-"""Dataclass models for sessions and entries; JSON (de)serialization."""
+"""v2 dataclass models. Flat entries, harness-owned identity."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
+
+
+EntryKind = Literal["requirement", "decision", "reverted"]
+AnchorType = Literal["ast", "hash", "file"]
 
 
 def now_iso() -> str:
@@ -11,143 +15,92 @@ def now_iso() -> str:
 
 
 @dataclass
-class Actor:
-    kind: str  # "human" | "agent"
-    id: str
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "Actor":
-        return cls(kind=d["kind"], id=d["id"])
-
-
-@dataclass
 class Anchor:
-    file: str
-    range: dict[str, int]  # {"start": int, "end": int}
-    content_hash: str
-    symbol: Optional[str] = None
-    commit_snapshot: Optional[str] = None
+    type: AnchorType
+    node_path: Optional[str] = None      # ast only
+    content_hash: Optional[str] = None   # hash / ast
+    byte_range: Optional[tuple[int, int]] = None  # advisory only
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "node_path": self.node_path,
+            "content_hash": self.content_hash,
+            "byte_range": list(self.byte_range) if self.byte_range else None,
+        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Anchor":
+        br = d.get("byte_range")
         return cls(
-            file=d["file"],
-            range=d["range"],
-            content_hash=d["content_hash"],
-            symbol=d.get("symbol"),
-            commit_snapshot=d.get("commit_snapshot"),
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "file": self.file,
-            "symbol": self.symbol,
-            "range": self.range,
-            "content_hash": self.content_hash,
-            "commit_snapshot": self.commit_snapshot,
-        }
-
-
-@dataclass
-class Confirmation:
-    user_id: str
-    session_id: str
-    utterance_span: str
-    at: str
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "Confirmation":
-        return cls(**d)
-
-
-@dataclass
-class Session:
-    id: str
-    created_at: str
-    created_by: Actor
-    raw_utterance: str
-    appended_utterances: list[str] = field(default_factory=list)
-
-    def corpus(self) -> str:
-        # concat with newlines so verbatim spans within one utterance work,
-        # and cross-utterance spans still work via full-text substring
-        return "\n".join([self.raw_utterance, *self.appended_utterances])
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "created_at": self.created_at,
-            "created_by": asdict(self.created_by),
-            "raw_utterance": self.raw_utterance,
-            "appended_utterances": self.appended_utterances,
-        }
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "Session":
-        return cls(
-            id=d["id"],
-            created_at=d["created_at"],
-            created_by=Actor.from_dict(d["created_by"]),
-            raw_utterance=d["raw_utterance"],
-            appended_utterances=d.get("appended_utterances", []),
+            type=d["type"],
+            node_path=d.get("node_path"),
+            content_hash=d.get("content_hash"),
+            byte_range=tuple(br) if br else None,
         )
 
 
 @dataclass
 class Entry:
     id: str
-    session_id: str
-    parent_id: Optional[str]
-    created_at: str
-    created_by: Actor
+    prompt_id: str
+    kind: EntryKind
+    file: str                       # relative path
     text: str
-    text_source: str  # "verbatim" | "authored"
-    anchor: Optional[Anchor]
-    introduced_at_commit: Optional[str] = None
+    anchor: Anchor
+    created_by: str                 # harness-supplied identity
+    created_at: str
+    rationale_source: str = "harness"   # "harness" | "git" | "user"
     supersedes: list[str] = field(default_factory=list)
-    reverts: list[str] = field(default_factory=list)
-    confirmed_by: Optional[Confirmation] = None
-    status_hint: Optional[str] = None
-    orphaned: bool = False
-    last_known_snippet: Optional[str] = None
+    normalized_hash: Optional[str] = None  # for revert detection
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
-            "session_id": self.session_id,
-            "parent_id": self.parent_id,
-            "created_at": self.created_at,
-            "created_by": asdict(self.created_by),
+            "prompt_id": self.prompt_id,
+            "kind": self.kind,
+            "file": self.file,
             "text": self.text,
-            "text_source": self.text_source,
-            "anchor": self.anchor.to_dict() if self.anchor else None,
-            "introduced_at_commit": self.introduced_at_commit,
+            "anchor": self.anchor.to_dict(),
+            "created_by": self.created_by,
+            "created_at": self.created_at,
+            "rationale_source": self.rationale_source,
             "supersedes": self.supersedes,
-            "reverts": self.reverts,
-            "confirmed_by": asdict(self.confirmed_by) if self.confirmed_by else None,
-            "status_hint": self.status_hint,
-            "orphaned": self.orphaned,
-            "last_known_snippet": self.last_known_snippet,
+            "normalized_hash": self.normalized_hash,
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Entry":
-        anchor = Anchor.from_dict(d["anchor"]) if d.get("anchor") else None
-        conf = Confirmation.from_dict(d["confirmed_by"]) if d.get("confirmed_by") else None
         return cls(
             id=d["id"],
-            session_id=d["session_id"],
-            parent_id=d.get("parent_id"),
-            created_at=d["created_at"],
-            created_by=Actor.from_dict(d["created_by"]),
+            prompt_id=d["prompt_id"],
+            kind=d["kind"],
+            file=d["file"],
             text=d["text"],
-            text_source=d["text_source"],
-            anchor=anchor,
-            introduced_at_commit=d.get("introduced_at_commit"),
+            anchor=Anchor.from_dict(d["anchor"]),
+            created_by=d["created_by"],
+            created_at=d["created_at"],
+            rationale_source=d.get("rationale_source", "harness"),
             supersedes=d.get("supersedes", []),
-            reverts=d.get("reverts", []),
-            confirmed_by=conf,
-            status_hint=d.get("status_hint"),
-            orphaned=d.get("orphaned", False),
-            last_known_snippet=d.get("last_known_snippet"),
+            normalized_hash=d.get("normalized_hash"),
         )
+
+
+@dataclass
+class Prompt:
+    id: str
+    text: str
+    created_by: str
+    created_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "text": self.text,
+            "created_by": self.created_by,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Prompt":
+        return cls(**d)
