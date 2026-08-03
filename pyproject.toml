@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nit"
+version = "0.1.0"
+description = "Git-adjacent provenance layer for codebases worked on with coding agents"
+requires-python = ">=3.10"
+dependencies = [
+    "click>=8.1",
+    "mcp>=1.0",
+]
+
+[project.scripts]
+nit = "nit.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
