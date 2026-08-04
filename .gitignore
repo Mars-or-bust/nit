@@ -8,4 +8,3 @@ dist/
 .coverage
 .mypy_cache/
 .claude/
-.nit/
