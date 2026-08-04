@@ -54,6 +54,39 @@ def test_prompt_save_load(repo: Path) -> None:
     assert data["id"] == p.id and data["text"] == "build v2"
 
 
+def test_prompt_roundtrip_preserves_context(repo: Path) -> None:
+    from nit.store import load_prompt
+    p = Prompt(
+        id=prompt_id(), text="build it",
+        created_by="ben", created_at=now_iso(),
+        context="proposal: add rationale grading + backfill tool",
+    )
+    save_prompt(repo, p)
+    got = load_prompt(repo, p.id)
+    assert got is not None
+    assert got.context == p.context
+
+
+def test_build_block_surfaces_prompt_excerpt(repo: Path) -> None:
+    pid = prompt_id()
+    save_prompt(repo, Prompt(
+        id=pid, text="build it",
+        created_by="ben", created_at=now_iso(),
+        context="proposal: add rationale grading and backfill",
+    ))
+    src = b"x = 1\n"
+    e = Entry(
+        id=entry_id(), prompt_id=pid, kind="decision", file="src/m.py",
+        text="wire post-hook grading",
+        anchor=Anchor(type="hash", content_hash="sha256:x", byte_range=(0, 5)),
+        created_by="agent", created_at=now_iso(),
+    )
+    append_entry(repo, e)
+    block = build_block(repo, "src/m.py", src)
+    assert "↳ ask: build it" in block
+    assert "re: proposal: add rationale grading" in block
+
+
 # ── anchor ladder ──────────────────────────────────────────────────────────
 
 PY_SOURCE = b"""\

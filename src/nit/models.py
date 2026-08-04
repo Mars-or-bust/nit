@@ -92,6 +92,7 @@ class Prompt:
     text: str
     created_by: str
     created_at: str
+    context: Optional[str] = None  # last assistant message preceding `text`
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -99,8 +100,15 @@ class Prompt:
             "text": self.text,
             "created_by": self.created_by,
             "created_at": self.created_at,
+            "context": self.context,
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Prompt":
-        return cls(**d)
+        return cls(
+            id=d["id"],
+            text=d["text"],
+            created_by=d["created_by"],
+            created_at=d["created_at"],
+            context=d.get("context"),
+        )

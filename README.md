@@ -20,8 +20,8 @@ Two failure modes agents hit constantly:
 v2 addresses these with harness hooks (pre/post tool use) rather than tools the agent has to remember to call:
 
 - **Pre-edit** blocks Edit/Write when the target range overlaps a previously reverted range. The block message names the exact `nit.override` call the agent must make via MCP to proceed.
-- **Post-edit** always records a `decision` entry after a successful Edit/Write, anchored via tree-sitter to the enclosing Python def/class (falling back to content hash for other languages). If the assistant message included `<nit-rationale>...</nit-rationale>`, that text becomes the entry text; otherwise the entry is recorded with `rationale_source="missing"` rather than blocked.
-- **Pre-read** injects a compact provenance block into any file the agent reads, so it sees prior decisions and reverts before touching the code.
+- **Post-edit** always records a `decision` entry after a successful Edit/Write, anchored via tree-sitter to the enclosing Python def/class (falling back to content hash for other languages). The rationale is pulled from `<nit-rationale>...</nit-rationale>` in the assistant message; the entry is graded (**ok** / **vague** / **missing**) and the post-hook echoes back a `[nit] ✓` or `[nit] ⚠` line with the exact `nit.backfill_rationale` call to patch a weak entry in the next reply.
+- **Pre-read** injects a compact provenance block into any file the agent reads, showing prior decisions/reverts *and* the user ask that drove each one (with the assistant proposal as referent when the user turn is terse, e.g. "build it" → `(re: <plan>)`).
 
 > **Why isn't rationale enforced at pre-edit time?** Claude Code fires `PreToolUse` before the assistant response is persisted to the transcript, so the pre-hook can't reliably see the current turn's message. Rationale capture happens at `PostToolUse`, where the transcript is complete.
 
@@ -101,6 +101,7 @@ The v2 MCP surface exposes exactly one tool:
 | Tool | Purpose |
 |---|---|
 | `nit.override` | Unblock an Edit/Write against a previously reverted range. Writes a `decision` entry whose `supersedes` list includes the offending revert ids, which removes them from the active-revert set so the retry succeeds. |
+| `nit.backfill_rationale` | Attach a real rationale to a decision entry the post-hook flagged as MISSING or VAGUE. Appends a superseding decision carrying the same anchor. Call this in reply to a `[nit] ⚠` echo. |
 
 Everything else (record/explain/find/list/confirm) is intentionally removed from the agent surface. Recording happens automatically via post-hook; humans debug via `nit show` / `nit find`.
 
@@ -158,9 +159,16 @@ Everything else (record/explain/find/list/confirm) is intentionally removed from
 1. Agent is about to Edit/Write a file.
 2. **Pre-hook** checks whether the target range overlaps any active (not-yet-superseded) revert. If yes → block with the override instructions above. If no → allow.
 3. Edit proceeds.
-4. **Post-hook** creates a `decision` entry anchored to the enclosing Python def/class (via tree-sitter) or content hash. Rationale is pulled from `<nit-rationale>...</nit-rationale>` in the assistant message via the transcript; if absent, the entry is still recorded with `rationale_source="missing"`. If the edit reintroduces content that was previously superseded, a `reverted` entry is also written.
+4. **Post-hook** creates a `decision` entry anchored to the enclosing Python def/class (via tree-sitter) or content hash. Rationale is pulled from `<nit-rationale>...</nit-rationale>` in the assistant message via the transcript; if absent, the entry is still recorded with `rationale_source="missing"`. Every entry links to a `Prompt` that stores both the user's message *and* the assistant response it referred to — so a one-word user turn like "yes" or "build it" still resolves to a concrete plan when read back later. If the edit reintroduces content that was previously superseded, a `reverted` entry is also written.
+5. **Post-hook echo**: after recording, the hook grades the rationale (**ok** / **vague** / **missing**) and returns an `additional_context` line the agent sees on the very next turn:
+   ```
+   [nit] ✓ recorded nit_01ABC… @ src/foo.py:parse_url
+   [nit] ⚠ recorded nit_01ABC… @ src/foo.py:parse_url — starts with 'fix' — name the caller, spec, or bug that drove this.
+     To backfill, call MCP `nit.backfill_rationale(entry_id='nit_01ABC…', rationale=<1-3 sentences on WHY this edit>)` in your next reply,
+     or include <nit-rationale>...</nit-rationale> in your next Edit message.
+   ```
 
-The agent only invokes a nit tool (`nit.override`) when a revert-block needs clearing — otherwise the harness owns the whole write path.
+The agent invokes a nit tool only when a warning comes back (`nit.backfill_rationale`) or a revert-block needs clearing (`nit.override`) — otherwise the harness owns the whole write path.
 
 ## The read path (also automatic)
 

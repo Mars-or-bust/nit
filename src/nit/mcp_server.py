@@ -1,4 +1,4 @@
-"""Minimal MCP server. One tool: nit.override.
+"""Minimal MCP server. Two tools: nit.override, nit.backfill_rationale.
 
 Everything else (record/explain/find/list/confirm/session.*) is deleted from
 the agent surface. Humans debug via `nit show` / `nit find` on the CLI.
@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, Optional
 
 from . import metrics
 from .ids import entry_id
 from .models import Anchor, Entry, now_iso
 from .paths import find_repo_root
-from .store import append_entry
+from .store import append_entry, iter_all_sidecars, read_sidecar, sidecar_to_source_rel
 
 
 def _tool_defs() -> list[dict[str, Any]]:
@@ -21,8 +21,9 @@ def _tool_defs() -> list[dict[str, Any]]:
         {
             "name": "nit.override",
             "description": (
-                "Acknowledge a blocked edit against a previously reverted range. "
-                "Records the justification and permits the follow-up edit."
+                "Unblock an Edit/Write against a previously reverted range. "
+                "Writes a decision entry whose `supersedes` includes the offending "
+                "revert ids so the retry succeeds."
             ),
             "inputSchema": {
                 "type": "object",
@@ -36,7 +37,24 @@ def _tool_defs() -> list[dict[str, Any]]:
                 },
                 "required": ["file", "justification"],
             },
-        }
+        },
+        {
+            "name": "nit.backfill_rationale",
+            "description": (
+                "Attach a rationale to a decision entry that was recorded as "
+                "MISSING or VAGUE. Appends a new decision that supersedes the "
+                "flagged one, carrying the same anchor. Call this in reply to a "
+                "[nit] ⚠ warning from the post-hook."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entry_id": {"type": "string"},
+                    "rationale": {"type": "string", "minLength": 20},
+                },
+                "required": ["entry_id", "rationale"],
+            },
+        },
     ]
 
 
@@ -60,9 +78,44 @@ def _override(args: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "entry_id": e.id}
 
 
+def _backfill_rationale(args: dict[str, Any]) -> dict[str, Any]:
+    root = find_repo_root()
+    target_id: str = args["entry_id"]
+    rationale: str = args["rationale"]
+    target: Optional[Entry] = None
+    for sc in iter_all_sidecars(root):
+        for e in read_sidecar(sc):
+            if e.id == target_id:
+                target = e
+                break
+        if target is not None:
+            break
+    if target is None:
+        raise ValueError(f"entry not found: {target_id}")
+    new_e = Entry(
+        id=entry_id(),
+        prompt_id=target.prompt_id,
+        kind="decision",
+        file=target.file,
+        text=rationale,
+        anchor=target.anchor,
+        created_by=args.get("created_by", "agent"),
+        created_at=now_iso(),
+        rationale_source="user",
+        supersedes=[target.id],
+        normalized_hash=target.normalized_hash,
+    )
+    append_entry(root, new_e)
+    metrics.record(root, "rationale_backfilled", file=target.file,
+                   entry_id=new_e.id, superseded=target.id)
+    return {"ok": True, "entry_id": new_e.id, "superseded": target.id}
+
+
 def _dispatch(name: str, args: dict[str, Any]) -> Any:
     if name == "nit.override":
         return _override(args)
+    if name == "nit.backfill_rationale":
+        return _backfill_rationale(args)
     raise ValueError(f"unknown tool: {name}")
 
 

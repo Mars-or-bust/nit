@@ -118,6 +118,48 @@ def _text_from_content(content: Any) -> str:
     return ""
 
 
+def _assistant_before_last_user(rows: list[dict[str, Any]]) -> str:
+    """Return the last assistant message text that appears *before* the most
+    recent user message. This is the referent for terse user turns like
+    "yes" / "build it" — the plan the user is responding to.
+    """
+    # find index of the most recent user message
+    def _role_of(row: dict[str, Any]) -> Optional[str]:
+        if row.get("role") in ("user", "assistant"):
+            r = row.get("role")
+            return r if isinstance(r, str) else None
+        msg = row.get("message")
+        if isinstance(msg, dict) and msg.get("role") in ("user", "assistant"):
+            r = msg.get("role")
+            return r if isinstance(r, str) else None
+        t = row.get("type")
+        if t in ("user", "assistant"):
+            return t if isinstance(t, str) else None
+        return None
+
+    def _content_of(row: dict[str, Any]) -> Any:
+        if "content" in row:
+            return row.get("content")
+        msg = row.get("message")
+        if isinstance(msg, dict):
+            return msg.get("content")
+        return None
+
+    last_user_idx = -1
+    for i in range(len(rows) - 1, -1, -1):
+        if _role_of(rows[i]) == "user":
+            last_user_idx = i
+            break
+    if last_user_idx <= 0:
+        return ""
+    for j in range(last_user_idx - 1, -1, -1):
+        if _role_of(rows[j]) == "assistant":
+            text = _text_from_content(_content_of(rows[j]))
+            if text:
+                return text
+    return ""
+
+
 def _last_role_text_from_transcript(rows: list[dict[str, Any]], role: str) -> str:
     """Walk a Claude Code JSONL transcript in reverse; return latest text for `role`.
 
@@ -140,6 +182,41 @@ def _last_role_text_from_transcript(rows: list[dict[str, Any]], role: str) -> st
     return ""
 
 _RATIONALE_RE = re.compile(r"<nit-rationale>(.*?)</nit-rationale>", re.DOTALL)
+
+_MIN_RATIONALE_CHARS = 20
+_VAGUE_STARTERS = (
+    "update", "updates", "fix", "fixes", "change", "changes", "modify",
+    "modifies", "edit", "edits", "refactor", "cleanup", "clean up", "tweak",
+    "small change", "quick fix", "wip", "todo",
+)
+
+
+def _grade_rationale(rationale_source: str, rationale: str) -> tuple[str, str]:
+    """Classify rationale quality. Returns (grade, note).
+
+    grade in {"ok", "missing", "vague"}. Heuristic-only — biased to nag on
+    the obvious cases (blank, one-word, generic verb).
+    """
+    if rationale_source != "user":
+        return "missing", "no <nit-rationale> tag in the assistant message"
+    r = rationale.strip()
+    if len(r) < _MIN_RATIONALE_CHARS:
+        return "vague", f"rationale is {len(r)} chars — say WHY, not just WHAT"
+    lower = r.lower().rstrip(".!:; ")
+    for pat in _VAGUE_STARTERS:
+        if lower == pat or lower.startswith(pat + " "):
+            return "vague", f"starts with '{pat}' — name the caller, spec, or bug that drove this"
+    return "ok", ""
+
+
+def _identifier_for_edit(anchor: Anchor, source: bytes) -> str:
+    """Short human-readable pointer for a just-recorded entry."""
+    if anchor.node_path:
+        return anchor.node_path
+    if anchor.byte_range:
+        line = source[: anchor.byte_range[0]].count(b"\n") + 1
+        return f"L{line}"
+    return "file"
 
 
 def _rel(repo_root: Path, path: str) -> Optional[str]:
@@ -195,9 +272,14 @@ def _current_prompt_id(repo_root: Path, payload: HookPayload) -> str:
     marker = nit_dir(repo_root) / ".current_prompt"
     p = cast(dict[str, Any], payload)
     user_text = ""
+    prior_assistant = ""
     tp = p.get("transcript_path")
     if isinstance(tp, str) and tp:
-        user_text = _last_role_text_from_transcript(_read_transcript(tp), "user")
+        rows = _read_transcript(tp)
+        user_text = _last_role_text_from_transcript(rows, "user")
+        # capture the assistant message immediately preceding this user turn —
+        # gives short user turns like "yes"/"build it" a resolvable referent
+        prior_assistant = _assistant_before_last_user(rows)
     if not user_text:
         for m in reversed(p.get("messages") or []):
             if isinstance(m, dict) and m.get("role") == "user":
@@ -226,6 +308,7 @@ def _current_prompt_id(repo_root: Path, payload: HookPayload) -> str:
             text=user_text or "(unknown user turn)",
             created_by=str(cast(dict[str, Any], payload).get("user", "unknown")),
             created_at=now_iso(),
+            context=prior_assistant or None,
         ),
     )
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -404,7 +487,19 @@ def handle_post_tool_use(raw_payload: object) -> HookResponse:
         append_entry(repo_root, rev)
         metrics.record(repo_root, "revert_detected", file=rel, prior_id=prior.id)
 
-    return _allow()
+    grade, note = _grade_rationale(rationale_source, rationale)
+    metrics.record(repo_root, "rationale_grade", file=rel, grade=grade, entry_id=decision.id)
+    ident = _identifier_for_edit(anchor, source)
+    if grade == "ok":
+        ctx = f"[nit] ✓ recorded {decision.id} @ {rel}:{ident}"
+    else:
+        ctx = (
+            f"[nit] ⚠ recorded {decision.id} @ {rel}:{ident} — {note}.\n"
+            f"To backfill, call MCP `nit.backfill_rationale(entry_id={decision.id!r}, "
+            f"rationale=<1-3 sentences on WHY this edit>)` in your next reply, "
+            f"or include <nit-rationale>...</nit-rationale> in your next Edit message."
+        )
+    return _context(ctx)
 
 
 # ── CLI entry ─────────────────────────────────────────────────────────────────
