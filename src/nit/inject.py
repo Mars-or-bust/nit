@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .anchor import resolve
 from .models import Entry
@@ -38,7 +38,7 @@ def build_block(
     if not entries:
         return ""
 
-    scored: list[tuple[int, str, Entry, dict]] = []
+    scored: list[tuple[int, str, Entry, dict[str, Any]]] = []
     for e in entries:
         r = resolve(e.anchor, source)
         # skip orphaned entries only if the file itself resolved (not None)

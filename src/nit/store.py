@@ -24,7 +24,7 @@ class StoreError(Exception):
 
 
 @contextmanager
-def repo_lock(repo_root: Path):
+def repo_lock(repo_root: Path) -> Iterator[None]:
     p = nit_dir(repo_root) / ".lock"
     p.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(p), os.O_CREAT | os.O_RDWR, 0o644)

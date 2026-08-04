@@ -76,11 +76,11 @@ def run_stdio() -> None:
 
     server: Server = Server("nit")
 
-    @server.list_tools()
+    @server.list_tools()  # type: ignore[untyped-decorator,no-untyped-call]
     async def _list_tools() -> list[Tool]:
         return [Tool(**t) for t in _tool_defs()]
 
-    @server.call_tool()
+    @server.call_tool()  # type: ignore[untyped-decorator]
     async def _call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         try:
             result = _dispatch(name, arguments or {})

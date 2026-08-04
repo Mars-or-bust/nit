@@ -1,27 +1,61 @@
-"""nit v2 CLI. Human surface is small: init, show, find, mcp, hook."""
+"""nit v2 CLI. Human surface is small: init, show, find, mcp, hook, metrics, migrate."""
 from __future__ import annotations
 
 import json
+import logging
+from collections import Counter
 from pathlib import Path
 
 import click
 
-from .paths import find_repo_root, nit_dir, entries_dir, prompts_dir
+from .paths import (
+    SCHEMA_VERSION,
+    config_path,
+    entries_dir,
+    find_repo_root,
+    metrics_path,
+    nit_dir,
+    prompts_dir,
+)
 
 
 def _root(path: str | None = None) -> Path:
     return find_repo_root(Path(path) if path else None)
 
 
+def _read_config(root: Path) -> dict[str, object]:
+    p = config_path(root)
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text())
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _write_config(root: Path, cfg: dict[str, object]) -> None:
+    p = config_path(root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(cfg, indent=2) + "\n")
+
+
 @click.group()
-def main() -> None:
+@click.option("-v", "--verbose", is_flag=True, help="Enable debug logging.")
+def main(verbose: bool) -> None:
     """nit — harness-owned provenance."""
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.WARNING,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
 
 
 @main.command()
 @click.option("--path", default=None, help="Directory to initialize (default: cwd).")
 def init(path: str | None) -> None:
-    """Create .nit/ layout in the current repo."""
+    """Create .nit/ layout in the current repo and validate anchor backends."""
+    from .anchor import ast_available, ast_unavailable_reason
+
     root = Path(path).resolve() if path else Path.cwd().resolve()
     nd = nit_dir(root)
     nd.mkdir(parents=True, exist_ok=True)
@@ -30,7 +64,18 @@ def init(path: str | None) -> None:
     gi = nd / ".gitignore"
     if not gi.exists():
         gi.write_text(".lock\n.current_prompt\nmetrics.jsonl\n")
-    click.echo(f"Initialized .nit at {nd}")
+
+    cfg = _read_config(root)
+    cfg.setdefault("schema_version", SCHEMA_VERSION)
+    _write_config(root, cfg)
+
+    click.echo(f"Initialized .nit at {nd} (schema_version={cfg['schema_version']})")
+    if not ast_available():
+        click.echo(
+            f"WARNING: {ast_unavailable_reason()}\n"
+            "AST-based Python anchors are disabled; nit will fall back to content-hash anchors.",
+            err=True,
+        )
     click.echo("Next: wire the Claude Code hooks (see README) and start the MCP server: nit mcp")
 
 
@@ -67,7 +112,7 @@ def find(query: str, limit: int) -> None:
 
     root = _root()
     q = query.lower()
-    hits: list[dict] = []
+    hits: list[dict[str, object]] = []
     for sc in iter_all_sidecars(root):
         file_rel = sidecar_to_source_rel(root, sc)
         for e in read_sidecar(sc):
@@ -85,6 +130,53 @@ def mcp() -> None:
     """Run the MCP server (stdio). Only exposes nit.override."""
     from .mcp_server import run_stdio
     run_stdio()
+
+
+@main.command()
+@click.option("--since", default=None, help="ISO timestamp; only count events at or after this time.")
+def metrics(since: str | None) -> None:
+    """Summarize .nit/metrics.jsonl by event type."""
+    root = _root()
+    p = metrics_path(root)
+    if not p.exists():
+        click.echo("no metrics recorded yet")
+        return
+    counts: Counter[str] = Counter()
+    total = 0
+    for line in p.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if since and str(row.get("at", "")) < since:
+            continue
+        counts[str(row.get("event", "?"))] += 1
+        total += 1
+    out = {"total": total, "by_event": dict(counts.most_common())}
+    click.echo(json.dumps(out, indent=2))
+
+
+@main.command()
+def migrate() -> None:
+    """Upgrade .nit/ layout to the current schema version. Idempotent."""
+    root = _root()
+    cfg = _read_config(root)
+    raw = cfg.get("schema_version", 0)
+    current = int(raw) if isinstance(raw, (int, str)) else 0
+    if current > SCHEMA_VERSION:
+        raise click.ClickException(
+            f"repo schema_version={current} is newer than this nit ({SCHEMA_VERSION}); upgrade nit"
+        )
+    if current == SCHEMA_VERSION:
+        click.echo(f"already at schema_version={SCHEMA_VERSION}, nothing to do")
+        return
+    # future: if current < SCHEMA_VERSION: run migrations 0→1, 1→2, ...
+    cfg["schema_version"] = SCHEMA_VERSION
+    _write_config(root, cfg)
+    click.echo(f"migrated schema_version {current} → {SCHEMA_VERSION}")
 
 
 @main.group()

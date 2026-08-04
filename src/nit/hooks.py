@@ -13,11 +13,12 @@ blocks with an actionable error. This is the enforcement point for spec §9.2.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional, TypedDict, cast
 
 from . import metrics
 from .anchor import make_anchor, normalized_hash, read_file
@@ -26,6 +27,59 @@ from .models import Anchor, Entry, Prompt, now_iso
 from .paths import find_repo_root, nit_dir
 from .revert import detect_reintroduction, find_active_reverted_on_range
 from .store import append_entry, entries_for_file, save_prompt
+
+log = logging.getLogger(__name__)
+
+
+class ToolInput(TypedDict, total=False):
+    file_path: str
+    old_string: str
+    new_string: str
+    content: str
+
+
+class Message(TypedDict, total=False):
+    role: str
+    content: Any
+
+
+class HookPayload(TypedDict, total=False):
+    tool_name: str
+    tool: str
+    tool_input: ToolInput
+    tool_result: dict[str, Any]
+    messages: list[Message]
+    assistant_message: str
+    context: str
+    transcript: str
+    user: str
+
+
+class HookResponse(TypedDict, total=False):
+    decision: Literal["allow", "block"]
+    reason: str
+    additional_context: str
+
+
+def _coerce_payload(raw: object) -> HookPayload:
+    """Best-effort coerce raw JSON to HookPayload shape. Never raises."""
+    if not isinstance(raw, dict):
+        log.warning("hook payload was not an object; got %s", type(raw).__name__)
+        return {}
+    out: dict[str, Any] = {}
+    for k in ("tool_name", "tool", "assistant_message", "context", "transcript", "user"):
+        v = raw.get(k)
+        if isinstance(v, str):
+            out[k] = v
+    ti = raw.get("tool_input")
+    out["tool_input"] = ti if isinstance(ti, dict) else {}
+    tr = raw.get("tool_result")
+    if isinstance(tr, dict):
+        out["tool_result"] = tr
+    msgs = raw.get("messages")
+    if isinstance(msgs, list):
+        out["messages"] = [m for m in msgs if isinstance(m, dict)]
+    return cast(HookPayload, out)
 
 _RATIONALE_RE = re.compile(r"<nit-rationale>(.*?)</nit-rationale>", re.DOTALL)
 _OVERRIDE_RE = re.compile(r"<nit-override>(.*?)</nit-override>", re.DOTALL)
@@ -48,31 +102,38 @@ def _byte_range_for_edit(source: bytes, old_string: str) -> Optional[tuple[int, 
     return (i, i + len(b))
 
 
-def _extract(tag_re: re.Pattern, text: str) -> Optional[str]:
+def _extract(tag_re: re.Pattern[str], text: str) -> Optional[str]:
     m = tag_re.search(text or "")
     if not m:
         return None
     return m.group(1).strip() or None
 
 
-def _last_assistant_text(payload: dict) -> str:
-    """Best-effort pull of the most recent assistant message text from hook payload."""
+def _last_assistant_text(payload: HookPayload) -> str:
+    p = cast(dict[str, Any], payload)
     for key in ("assistant_message", "context", "transcript"):
-        v = payload.get(key)
+        v = p.get(key)
         if isinstance(v, str):
             return v
-    msgs = payload.get("messages") or []
+    msgs = p.get("messages") or []
     for m in reversed(msgs):
-        if isinstance(m, dict) and m.get("role") == "assistant":
-            c = m.get("content")
-            if isinstance(c, str):
-                return c
-            if isinstance(c, list):
-                return "\n".join(p.get("text", "") for p in c if isinstance(p, dict))
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            parts: list[str] = []
+            for part in c:
+                if isinstance(part, dict):
+                    t = part.get("text", "")
+                    if isinstance(t, str):
+                        parts.append(t)
+            return "\n".join(parts)
     return ""
 
 
-def _current_prompt_id(repo_root: Path, payload: dict) -> str:
+def _current_prompt_id(repo_root: Path, payload: HookPayload) -> str:
     """Get or create the prompt_id for the active user turn.
 
     Kept simple: stored in .nit/.current_prompt. Overwritten by pre-hook when a
@@ -96,7 +157,7 @@ def _current_prompt_id(repo_root: Path, payload: dict) -> str:
         except json.JSONDecodeError:
             pass
 
-    if existing_id and (not user_text or user_text == existing_text):
+    if isinstance(existing_id, str) and (not user_text or user_text == existing_text):
         return existing_id
 
     pid = new_prompt_id()
@@ -105,7 +166,7 @@ def _current_prompt_id(repo_root: Path, payload: dict) -> str:
         Prompt(
             id=pid,
             text=user_text or "(unknown user turn)",
-            created_by=payload.get("user", "unknown"),
+            created_by=str(cast(dict[str, Any], payload).get("user", "unknown")),
             created_at=now_iso(),
         ),
     )
@@ -114,21 +175,22 @@ def _current_prompt_id(repo_root: Path, payload: dict) -> str:
     return pid
 
 
-def _allow() -> dict:
+def _allow() -> HookResponse:
     return {"decision": "allow"}
 
 
-def _block(reason: str) -> dict:
+def _block(reason: str) -> HookResponse:
     return {"decision": "block", "reason": reason}
 
 
-def _context(text: str) -> dict:
+def _context(text: str) -> HookResponse:
     return {"decision": "allow", "additional_context": text}
 
 
 # ── pre-tool-use ──────────────────────────────────────────────────────────────
 
-def handle_pre_tool_use(payload: dict) -> dict:
+def handle_pre_tool_use(raw_payload: object) -> HookResponse:
+    payload = _coerce_payload(raw_payload)
     tool = payload.get("tool_name") or payload.get("tool") or ""
     tool_input = payload.get("tool_input") or {}
     try:
@@ -143,7 +205,7 @@ def handle_pre_tool_use(payload: dict) -> dict:
     return _allow()
 
 
-def _pre_read(repo_root: Path, tool_input: dict) -> dict:
+def _pre_read(repo_root: Path, tool_input: ToolInput) -> HookResponse:
     file_path = tool_input.get("file_path") or ""
     rel = _rel(repo_root, file_path)
     if rel is None:
@@ -162,7 +224,7 @@ def _pre_read(repo_root: Path, tool_input: dict) -> dict:
     return _context(block)
 
 
-def _pre_edit(repo_root: Path, tool_input: dict, payload: dict, tool: str) -> dict:
+def _pre_edit(repo_root: Path, tool_input: ToolInput, payload: HookPayload, tool: str) -> HookResponse:
     file_path = tool_input.get("file_path") or ""
     rel = _rel(repo_root, file_path)
     if rel is None:
@@ -198,7 +260,8 @@ def _pre_edit(repo_root: Path, tool_input: dict, payload: dict, tool: str) -> di
 
 # ── post-tool-use ─────────────────────────────────────────────────────────────
 
-def handle_post_tool_use(payload: dict) -> dict:
+def handle_post_tool_use(raw_payload: object) -> HookResponse:
+    payload = _coerce_payload(raw_payload)
     tool = payload.get("tool_name") or payload.get("tool") or ""
     if tool not in ("Edit", "Write"):
         return _allow()
@@ -246,7 +309,7 @@ def handle_post_tool_use(payload: dict) -> dict:
         file=rel,
         text=rationale,
         anchor=anchor,
-        created_by=payload.get("user", "harness"),
+        created_by=str(cast(dict[str, Any], payload).get("user", "harness")),
         created_at=now_iso(),
         normalized_hash=normalized_hash(slice_.decode("utf-8", errors="replace")),
     )
@@ -267,7 +330,7 @@ def handle_post_tool_use(payload: dict) -> dict:
             file=rel,
             text=(override or f"revert of {prior.id}: {prior.text[:200]}"),
             anchor=anchor,
-            created_by=payload.get("user", "harness"),
+            created_by=str(cast(dict[str, Any], payload).get("user", "harness")),
             created_at=now_iso(),
             rationale_source="user" if override else "harness",
             supersedes=[prior.id],

@@ -5,19 +5,35 @@ Never returns a range if it can't verify — degrades to file-scoped orphan.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .models import Anchor
 
+log = logging.getLogger(__name__)
+
+_PY_PARSER: Any = None
+_PY_IMPORT_ERROR: Optional[str] = None
 try:
     import tree_sitter_python as tspython
     from tree_sitter import Language, Parser
+
     _PY_LANG = Language(tspython.language())
     _PY_PARSER = Parser(_PY_LANG)
-except Exception:  # tree-sitter is optional at import time; features degrade
-    _PY_PARSER = None
+except ImportError as _ex:
+    _PY_IMPORT_ERROR = f"tree-sitter Python bindings unavailable: {_ex}"
+    log.warning("%s — AST anchors disabled, falling back to content hashes", _PY_IMPORT_ERROR)
+
+
+def ast_available() -> bool:
+    """True when tree-sitter Python bindings loaded and AST anchors work."""
+    return _PY_PARSER is not None
+
+
+def ast_unavailable_reason() -> Optional[str]:
+    return _PY_IMPORT_ERROR
 
 
 def _sha(b: bytes) -> str:
@@ -53,7 +69,7 @@ def read_file(root: Path, rel: str) -> Optional[bytes]:
         return None
 
 
-def _named_defs(node, parents: list[str], out: list[tuple[str, tuple[int, int]]]) -> None:
+def _named_defs(node: Any, parents: list[str], out: list[tuple[str, tuple[int, int]]]) -> None:
     """Walk tree-sitter Python tree; emit (dotted_path, (start_byte, end_byte)) for
     every named def/class."""
     if node.type in ("function_definition", "class_definition"):
@@ -110,7 +126,7 @@ def make_anchor(file_rel: str, source: bytes, byte_range: tuple[int, int]) -> An
     )
 
 
-def resolve(anchor: Anchor, source: Optional[bytes]) -> dict:
+def resolve(anchor: Anchor, source: Optional[bytes]) -> dict[str, Any]:
     """Return {status, byte_range|None, snippet|None}.
 
     status ∈ {ok, drifted, orphaned}. Never returns a byte_range unless verified.
@@ -118,12 +134,26 @@ def resolve(anchor: Anchor, source: Optional[bytes]) -> dict:
     if source is None:
         return {"status": "orphaned", "byte_range": None, "snippet": None}
 
-    if anchor.type == "ast" and anchor.node_path and _PY_PARSER is not None:
-        for path, (ns, ne) in python_defs(source):
-            if path == anchor.node_path:
-                snippet = source[ns:ne]
-                status = "ok" if _sha(snippet) == anchor.content_hash else "drifted"
-                return {"status": status, "byte_range": (ns, ne), "snippet": snippet}
+    if anchor.type == "ast" and anchor.node_path:
+        if _PY_PARSER is None:
+            log.warning(
+                "resolve: AST anchor %s cannot be verified (tree-sitter unavailable); "
+                "falling back to content hash",
+                anchor.node_path,
+            )
+        else:
+            for path, (ns, ne) in python_defs(source):
+                if path == anchor.node_path:
+                    snippet = source[ns:ne]
+                    status = "ok" if _sha(snippet) == anchor.content_hash else "drifted"
+                    return {"status": status, "byte_range": (ns, ne), "snippet": snippet}
+            log.debug("resolve: AST node_path %s not found; falling back to content hash", anchor.node_path)
+
+    if not anchor.node_path and not anchor.content_hash and anchor.type != "file":
+        log.error(
+            "resolve: anchor has neither node_path nor content_hash (type=%s) — cannot recover",
+            anchor.type,
+        )
 
     if anchor.content_hash:
         # try recorded byte_range first (fast path)

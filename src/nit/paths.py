@@ -4,9 +4,15 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
+SCHEMA_VERSION = 1
+
 
 class RepoError(Exception):
     pass
+
+
+def config_path(repo_root: Path) -> Path:
+    return repo_root / ".nit" / "config.json"
 
 
 def find_repo_root(start: Path | None = None) -> Path:
