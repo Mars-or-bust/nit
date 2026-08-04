@@ -217,7 +217,9 @@ def test_build_block_respects_budget(repo: Path) -> None:
 
 # ── hooks ──────────────────────────────────────────────────────────────────
 
-def test_pre_edit_blocks_without_rationale(repo: Path) -> None:
+def test_pre_edit_allows_without_rationale(repo: Path) -> None:
+    """v2 restructure: pre-hook no longer enforces rationale; post-hook records
+    it (or marks it missing) after the tool has run."""
     (repo / "a.py").write_text("x = 1\n")
     payload = {
         "tool_name": "Edit",
@@ -225,11 +227,10 @@ def test_pre_edit_blocks_without_rationale(repo: Path) -> None:
         "messages": [{"role": "assistant", "content": "just doing the thing"}],
     }
     result = handle_pre_tool_use(payload)
-    assert result["decision"] == "block"
-    assert "rationale" in result["reason"].lower()
+    assert result["decision"] == "allow"
 
 
-def test_pre_edit_allows_with_rationale(repo: Path) -> None:
+def test_pre_edit_allows_with_or_without_rationale_tag(repo: Path) -> None:
     (repo / "a.py").write_text("x = 1\n")
     payload = {
         "tool_name": "Edit",
@@ -259,9 +260,13 @@ def test_pre_edit_blocks_reverted_range_without_override(repo: Path) -> None:
     result = handle_pre_tool_use(payload)
     assert result["decision"] == "block"
     assert "previously reverted" in result["reason"]
+    assert "nit.override" in result["reason"]
 
 
-def test_pre_edit_reverted_range_passes_with_override(repo: Path) -> None:
+def test_pre_edit_reverted_range_unblocked_by_supersede(repo: Path) -> None:
+    """Override flow: a decision entry whose `supersedes` includes the revert id
+    removes it from the active-revert set, unblocking the range. This is what
+    the MCP `nit.override` tool writes."""
     (repo / "a.py").write_text("x = 1\n")
     src = (repo / "a.py").read_bytes()
     old = "x = 1"
@@ -272,10 +277,17 @@ def test_pre_edit_reverted_range_passes_with_override(repo: Path) -> None:
         created_by="harness", created_at=now_iso(),
     )
     append_entry(repo, rev)
+    override_decision = Entry(
+        id=entry_id(), prompt_id=prompt_id(), kind="decision", file="a.py",
+        text="override: compliance requires it now",
+        anchor=Anchor(type="file"),
+        created_by="agent", created_at=now_iso(),
+        rationale_source="user", supersedes=[rev.id],
+    )
+    append_entry(repo, override_decision)
     payload = {
         "tool_name": "Edit",
         "tool_input": {"file_path": str(repo / "a.py"), "old_string": old, "new_string": "x = 1  # again"},
-        "messages": [{"role": "assistant", "content": "<nit-override>compliance requires it now</nit-override>"}],
     }
     result = handle_pre_tool_use(payload)
     assert result["decision"] == "allow"
@@ -290,12 +302,28 @@ def test_post_edit_writes_decision(repo: Path) -> None:
             {"role": "user", "content": "bump return to 2"},
             {"role": "assistant", "content": "<nit-rationale>callers expect 2 now</nit-rationale>"},
         ],
-        "tool_result": {"is_error": False},
+        "tool_response": {"is_error": False},
     }
     handle_post_tool_use(payload)
     entries = entries_for_file(repo, "a.py")
     assert len(entries) == 1
     assert entries[0].kind == "decision"
     assert entries[0].text == "callers expect 2 now"
+    assert entries[0].rationale_source == "user"
     assert entries[0].anchor.type == "ast"
     assert entries[0].anchor.node_path == "foo"
+
+
+def test_post_edit_marks_missing_rationale(repo: Path) -> None:
+    (repo / "a.py").write_text("def foo():\n    return 2\n")
+    payload = {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": str(repo / "a.py"), "old_string": "return 1", "new_string": "return 2"},
+        "messages": [{"role": "assistant", "content": "no tag here"}],
+        "tool_response": {"is_error": False},
+    }
+    handle_post_tool_use(payload)
+    entries = entries_for_file(repo, "a.py")
+    assert len(entries) == 1
+    assert entries[0].rationale_source == "missing"
+    assert entries[0].text == "(no rationale captured)"

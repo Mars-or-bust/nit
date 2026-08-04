@@ -48,10 +48,12 @@ class HookPayload(TypedDict, total=False):
     tool: str
     tool_input: ToolInput
     tool_result: dict[str, Any]
+    tool_response: dict[str, Any]
     messages: list[Message]
     assistant_message: str
     context: str
     transcript: str
+    transcript_path: str
     user: str
 
 
@@ -67,22 +69,77 @@ def _coerce_payload(raw: object) -> HookPayload:
         log.warning("hook payload was not an object; got %s", type(raw).__name__)
         return {}
     out: dict[str, Any] = {}
-    for k in ("tool_name", "tool", "assistant_message", "context", "transcript", "user"):
+    for k in ("tool_name", "tool", "assistant_message", "context", "transcript",
+              "transcript_path", "user"):
         v = raw.get(k)
         if isinstance(v, str):
             out[k] = v
     ti = raw.get("tool_input")
     out["tool_input"] = ti if isinstance(ti, dict) else {}
-    tr = raw.get("tool_result")
-    if isinstance(tr, dict):
-        out["tool_result"] = tr
+    for rk in ("tool_result", "tool_response"):
+        v = raw.get(rk)
+        if isinstance(v, dict):
+            out[rk] = v
     msgs = raw.get("messages")
     if isinstance(msgs, list):
         out["messages"] = [m for m in msgs if isinstance(m, dict)]
     return cast(HookPayload, out)
 
+
+def _read_transcript(path: str) -> list[dict[str, Any]]:
+    """Parse a Claude Code JSONL transcript. Returns [] on any error."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            rows: list[dict[str, Any]] = []
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    rows.append(obj)
+            return rows
+    except OSError:
+        return []
+
+
+def _text_from_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for p in content:
+            if isinstance(p, dict) and isinstance(p.get("text"), str):
+                parts.append(p["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def _last_role_text_from_transcript(rows: list[dict[str, Any]], role: str) -> str:
+    """Walk a Claude Code JSONL transcript in reverse; return latest text for `role`.
+
+    Handles both {"role":..., "content":...} and
+    {"type":"user"|"assistant", "message":{"role":..., "content":...}} shapes.
+    """
+    for row in reversed(rows):
+        content: Any = None
+        if row.get("role") == role:
+            content = row.get("content")
+        else:
+            msg = row.get("message")
+            if isinstance(msg, dict):
+                if msg.get("role") == role or row.get("type") == role:
+                    content = msg.get("content")
+        if content is not None:
+            text = _text_from_content(content)
+            if text:
+                return text
+    return ""
+
 _RATIONALE_RE = re.compile(r"<nit-rationale>(.*?)</nit-rationale>", re.DOTALL)
-_OVERRIDE_RE = re.compile(r"<nit-override>(.*?)</nit-override>", re.DOTALL)
 
 
 def _rel(repo_root: Path, path: str) -> Optional[str]:
@@ -115,21 +172,17 @@ def _last_assistant_text(payload: HookPayload) -> str:
         v = p.get(key)
         if isinstance(v, str):
             return v
-    msgs = p.get("messages") or []
-    for m in reversed(msgs):
+    tp = p.get("transcript_path")
+    if isinstance(tp, str) and tp:
+        text = _last_role_text_from_transcript(_read_transcript(tp), "assistant")
+        if text:
+            return text
+    for m in reversed(p.get("messages") or []):
         if not isinstance(m, dict) or m.get("role") != "assistant":
             continue
-        c = m.get("content")
-        if isinstance(c, str):
-            return c
-        if isinstance(c, list):
-            parts: list[str] = []
-            for part in c:
-                if isinstance(part, dict):
-                    t = part.get("text", "")
-                    if isinstance(t, str):
-                        parts.append(t)
-            return "\n".join(parts)
+        text = _text_from_content(m.get("content"))
+        if text:
+            return text
     return ""
 
 
@@ -140,12 +193,17 @@ def _current_prompt_id(repo_root: Path, payload: HookPayload) -> str:
     fresh user message text is observed.
     """
     marker = nit_dir(repo_root) / ".current_prompt"
+    p = cast(dict[str, Any], payload)
     user_text = ""
-    for m in reversed(payload.get("messages") or []):
-        if isinstance(m, dict) and m.get("role") == "user":
-            c = m.get("content")
-            user_text = c if isinstance(c, str) else json.dumps(c)
-            break
+    tp = p.get("transcript_path")
+    if isinstance(tp, str) and tp:
+        user_text = _last_role_text_from_transcript(_read_transcript(tp), "user")
+    if not user_text:
+        for m in reversed(p.get("messages") or []):
+            if isinstance(m, dict) and m.get("role") == "user":
+                c = m.get("content")
+                user_text = c if isinstance(c, str) else json.dumps(c)
+                break
 
     existing_id = None
     existing_text = ""
@@ -225,6 +283,12 @@ def _pre_read(repo_root: Path, tool_input: ToolInput) -> HookResponse:
 
 
 def _pre_edit(repo_root: Path, tool_input: ToolInput, payload: HookPayload, tool: str) -> HookResponse:
+    """Block only if the target range is under an active (not-superseded) revert.
+
+    Rationale capture is handled entirely by post_tool_use; pre_tool_use no
+    longer inspects assistant text, because Claude Code fires PreToolUse before
+    the assistant response is persisted to the transcript.
+    """
     file_path = tool_input.get("file_path") or ""
     rel = _rel(repo_root, file_path)
     if rel is None:
@@ -236,25 +300,19 @@ def _pre_edit(repo_root: Path, tool_input: ToolInput, payload: HookPayload, tool
         old = tool_input.get("old_string") or ""
         br = _byte_range_for_edit(source, old)
 
-    assistant = _last_assistant_text(payload)
-    override = _extract(_OVERRIDE_RE, assistant)
     reverted_hits = find_active_reverted_on_range(repo_root, rel, br)
-    if reverted_hits and not override:
-        prior = "\n".join(f"  - {e.text[:200]}" for e in reverted_hits[:3])
-        metrics.record(repo_root, "edit_blocked", file=rel, reverted_ids=[e.id for e in reverted_hits])
+    if reverted_hits:
+        prior = "\n".join(f"  - {e.id}: {e.text[:200]}" for e in reverted_hits[:3])
+        ids = [e.id for e in reverted_hits]
+        metrics.record(repo_root, "edit_blocked", file=rel, reverted_ids=ids)
         return _block(
             f"nit: this range was previously reverted. Prior reasoning:\n{prior}\n\n"
-            "If you still want to proceed, add <nit-override>your justification</nit-override> "
-            "to your message and retry."
+            "To proceed, call the MCP tool `nit.override` with:\n"
+            f"  file={rel!r}\n"
+            f"  prior_entry_ids={ids}\n"
+            "  justification=<why this time it is correct>\n"
+            "Then retry the edit."
         )
-
-    rationale = _extract(_RATIONALE_RE, assistant) or override
-    if rationale is None:
-        return _block(
-            "nit: Edit/Write requires a rationale. Add <nit-rationale>1-3 sentences on WHY "
-            "this change</nit-rationale> to your message and retry."
-        )
-
     return _allow()
 
 
@@ -266,9 +324,10 @@ def handle_post_tool_use(raw_payload: object) -> HookResponse:
     if tool not in ("Edit", "Write"):
         return _allow()
     tool_input = payload.get("tool_input") or {}
-    result = payload.get("tool_result") or {}
-    if isinstance(result, dict) and result.get("is_error"):
-        return _allow()
+    for rk in ("tool_response", "tool_result"):
+        r = cast(dict[str, Any], payload).get(rk) or {}
+        if isinstance(r, dict) and r.get("is_error"):
+            return _allow()
 
     try:
         repo_root = find_repo_root()
@@ -285,8 +344,9 @@ def handle_post_tool_use(raw_payload: object) -> HookResponse:
         return _allow()
 
     assistant = _last_assistant_text(payload)
-    rationale = _extract(_RATIONALE_RE, assistant) or "(no rationale captured)"
-    override = _extract(_OVERRIDE_RE, assistant)
+    parsed = _extract(_RATIONALE_RE, assistant)
+    rationale = parsed or "(no rationale captured)"
+    rationale_source = "user" if parsed else "missing"
     pid = _current_prompt_id(repo_root, payload)
 
     if tool == "Edit":
@@ -302,6 +362,7 @@ def handle_post_tool_use(raw_payload: object) -> HookResponse:
         anchor = Anchor(type="file")
         slice_ = source
 
+    user_id = str(cast(dict[str, Any], payload).get("user", "harness"))
     decision = Entry(
         id=entry_id(),
         prompt_id=pid,
@@ -309,12 +370,16 @@ def handle_post_tool_use(raw_payload: object) -> HookResponse:
         file=rel,
         text=rationale,
         anchor=anchor,
-        created_by=str(cast(dict[str, Any], payload).get("user", "harness")),
+        created_by=user_id,
         created_at=now_iso(),
+        rationale_source=rationale_source,
         normalized_hash=normalized_hash(slice_.decode("utf-8", errors="replace")),
     )
     append_entry(repo_root, decision)
-    metrics.record(repo_root, "anchor_resolution", file=rel, anchor_type=anchor.type)
+    metrics.record(
+        repo_root, "anchor_resolution", file=rel,
+        anchor_type=anchor.type, rationale_source=rationale_source,
+    )
 
     # revert detection: was any prior-superseded content reintroduced?
     if tool == "Edit":
@@ -328,21 +393,16 @@ def handle_post_tool_use(raw_payload: object) -> HookResponse:
             prompt_id=pid,
             kind="reverted",
             file=rel,
-            text=(override or f"revert of {prior.id}: {prior.text[:200]}"),
+            text=f"revert of {prior.id}: {prior.text[:200]}",
             anchor=anchor,
-            created_by=str(cast(dict[str, Any], payload).get("user", "harness")),
+            created_by=user_id,
             created_at=now_iso(),
-            rationale_source="user" if override else "harness",
+            rationale_source="harness",
             supersedes=[prior.id],
             normalized_hash=decision.normalized_hash,
         )
         append_entry(repo_root, rev)
-        metrics.record(
-            repo_root,
-            "revert_detected_confirmed" if override else "revert_detected_dismissed",
-            file=rel,
-            prior_id=prior.id,
-        )
+        metrics.record(repo_root, "revert_detected", file=rel, prior_id=prior.id)
 
     return _allow()
 

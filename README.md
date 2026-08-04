@@ -19,9 +19,11 @@ Two failure modes agents hit constantly:
 
 v2 addresses these with harness hooks (pre/post tool use) rather than tools the agent has to remember to call:
 
-- **Pre-edit** blocks any Edit/Write that lacks a `<nit-rationale>...</nit-rationale>` tag in the assistant message, and blocks writes to ranges that were previously reverted unless the assistant adds a `<nit-override>...</nit-override>` justification.
-- **Post-edit** records a `decision` entry with the rationale, anchored via tree-sitter to the enclosing Python def/class (falling back to content hash for other languages).
+- **Pre-edit** blocks Edit/Write when the target range overlaps a previously reverted range. The block message names the exact `nit.override` call the agent must make via MCP to proceed.
+- **Post-edit** always records a `decision` entry after a successful Edit/Write, anchored via tree-sitter to the enclosing Python def/class (falling back to content hash for other languages). If the assistant message included `<nit-rationale>...</nit-rationale>`, that text becomes the entry text; otherwise the entry is recorded with `rationale_source="missing"` rather than blocked.
 - **Pre-read** injects a compact provenance block into any file the agent reads, so it sees prior decisions and reverts before touching the code.
+
+> **Why isn't rationale enforced at pre-edit time?** Claude Code fires `PreToolUse` before the assistant response is persisted to the transcript, so the pre-hook can't reliably see the current turn's message. Rationale capture happens at `PostToolUse`, where the transcript is complete.
 
 ---
 
@@ -98,9 +100,25 @@ The v2 MCP surface exposes exactly one tool:
 
 | Tool | Purpose |
 |---|---|
-| `nit.override` | Acknowledge a blocked edit against a previously reverted range and record justification. |
+| `nit.override` | Unblock an Edit/Write against a previously reverted range. Writes a `decision` entry whose `supersedes` list includes the offending revert ids, which removes them from the active-revert set so the retry succeeds. |
 
-Everything else (record/explain/find/list/confirm) is intentionally removed from the agent surface. Recording happens automatically via hooks; humans debug via `nit show` / `nit find`.
+Everything else (record/explain/find/list/confirm) is intentionally removed from the agent surface. Recording happens automatically via post-hook; humans debug via `nit show` / `nit find`.
+
+### Override flow
+
+1. Agent attempts an Edit whose range overlaps a `reverted` entry.
+2. Pre-hook blocks with a message like:
+   ```
+   nit: this range was previously reverted. Prior reasoning:
+     - nit_01ABC…: original decision, don't reintroduce
+   To proceed, call the MCP tool `nit.override` with:
+     file='src/foo.py'
+     prior_entry_ids=['nit_01ABC…']
+     justification=<why this time it is correct>
+   Then retry the edit.
+   ```
+3. Agent calls `nit.override` with those exact args. That writes a decision entry with `supersedes=prior_entry_ids`.
+4. Agent retries the Edit. Pre-hook sees the revert has been superseded and allows it. Post-hook records the follow-up decision as usual.
 
 ---
 
@@ -138,11 +156,11 @@ Everything else (record/explain/find/list/confirm) is intentionally removed from
 ## The write path (automatic)
 
 1. Agent is about to Edit/Write a file.
-2. **Pre-hook** reads the last assistant message. If it lacks `<nit-rationale>...</nit-rationale>`, the edit is blocked with an actionable error. If the target range was previously reverted, the edit is blocked unless the message also has `<nit-override>...</nit-override>`.
+2. **Pre-hook** checks whether the target range overlaps any active (not-yet-superseded) revert. If yes → block with the override instructions above. If no → allow.
 3. Edit proceeds.
-4. **Post-hook** creates a `decision` entry anchored to the enclosing Python def/class (via tree-sitter) or content hash, with the rationale as text. If the edit reintroduces content that was previously superseded, a `reverted` entry is also written.
+4. **Post-hook** creates a `decision` entry anchored to the enclosing Python def/class (via tree-sitter) or content hash. Rationale is pulled from `<nit-rationale>...</nit-rationale>` in the assistant message via the transcript; if absent, the entry is still recorded with `rationale_source="missing"`. If the edit reintroduces content that was previously superseded, a `reverted` entry is also written.
 
-The agent never calls a nit tool during the write path — the harness owns it.
+The agent only invokes a nit tool (`nit.override`) when a revert-block needs clearing — otherwise the harness owns the whole write path.
 
 ## The read path (also automatic)
 
