@@ -5,3 +5,7 @@ __pycache__/
 *.pyc
 build/
 dist/
+.coverage
+.mypy_cache/
+.claude/
+.nit/
