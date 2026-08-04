@@ -1,21 +1,27 @@
 # nit
 
-A git-adjacent provenance layer for codebases worked on with coding agents.
+A harness-owned provenance layer for codebases worked on with coding agents.
 
-Nit records **why** code exists by attaching structured provenance entries — rooted in the verbatim human queries that triggered work — to specific code ranges. Your coding agent can look up "what code implements this requirement?" and "why does this line exist, what decisions led here, and what have we already tried and reverted?" without polluting the source with inline comments.
+Nit records **why** code exists by attaching structured entries (requirements, decisions, reverts) to specific code ranges — anchored via AST node paths and content hashes so they survive edits. Your coding agent gets automatic warnings when it's about to re-introduce previously reverted code, and read-side context on why any given file looks the way it does.
 
-Nit is a **sidecar** on top of git. It doesn't wrap or replace git — nits live in `.nit/` in your repo, travel with branches, and show up in PR diffs alongside the code they justify.
+Nit is a **sidecar** on top of git. Entries live in `.nit/` in your repo, travel with branches, and show up in PR diffs alongside the code they justify.
+
+> **This is v2.** The design in `requirements.md` and older docs describes v1 (sessions, `nit.record`, `nit.explain`, `nit.confirm`). v2 is much smaller — the harness (Claude Code hooks) owns all write paths, the MCP surface is one tool (`nit.override`), and humans debug via the CLI. See `requirements-v2.md` for the current spec.
 
 ---
 
-## Why hook it into your coding assistant?
+## What v2 gives your agent
 
 Two failure modes agents hit constantly:
 
-- **Code without justification.** The agent can't tell whether a piece of code is load-bearing intent or leftover experiment. Inline comments at the density this demands blow the context budget when you load the whole file.
-- **Loop-prone edits.** The agent re-adds code that was intentionally removed, or "cleans up" code that exists for a specific reason not visible in the file. There's no record of prior decisions to consult.
+- **Code without justification.** The agent can't tell whether a piece of code is load-bearing intent or leftover experiment.
+- **Loop-prone edits.** The agent re-adds code that was intentionally removed, or "cleans up" code that exists for a specific reason not visible in the file.
 
-Nit gives your agent a structured, queryable, sparse-by-design record it can query natively over MCP.
+v2 addresses these with harness hooks (pre/post tool use) rather than tools the agent has to remember to call:
+
+- **Pre-edit** blocks any Edit/Write that lacks a `<nit-rationale>...</nit-rationale>` tag in the assistant message, and blocks writes to ranges that were previously reverted unless the assistant adds a `<nit-override>...</nit-override>` justification.
+- **Post-edit** records a `decision` entry with the rationale, anchored via tree-sitter to the enclosing Python def/class (falling back to content hash for other languages).
+- **Pre-read** injects a compact provenance block into any file the agent reads, so it sees prior decisions and reverts before touching the code.
 
 ---
 
@@ -27,10 +33,10 @@ Requires Python 3.10+.
 git clone <this-repo>
 cd query_git
 python3 -m venv .venv
-.venv/bin/pip install -e .
+.venv/bin/pip install -e ".[dev]"
 ```
 
-That installs the `nit` CLI. Verify:
+Verify:
 
 ```bash
 .venv/bin/nit --help
@@ -40,27 +46,42 @@ That installs the `nit` CLI. Verify:
 
 ## Bootstrap a repo
 
-Inside any git repo:
-
 ```bash
 nit init
 ```
 
-This creates `.nit/`, writes a default `config.json`, initializes the SQLite index, and installs a `post-commit` hook that keeps anchors and stamps up to date after each commit.
+Creates `.nit/{entries,prompts}/`, writes `.nit/config.json` with the current `schema_version`, and warns if tree-sitter Python bindings aren't loadable (AST anchors will fall back to content hashes).
 
-Nit is **forward-only**: it does not backfill entries from git history. Its value compounds from the point of adoption.
+Nit is **forward-only**: it does not backfill entries from git history.
 
 ---
 
-## Wire it into your coding assistant (MCP)
+## Wire it into Claude Code
 
-Start the MCP server:
+Two pieces:
+
+### 1. Hooks (the enforcement path)
+
+Add to your Claude Code settings:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Read|Edit|Write", "hooks": [{ "type": "command", "command": "/absolute/path/to/.venv/bin/nit hook pre" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "/absolute/path/to/.venv/bin/nit hook post" }] }
+    ]
+  }
+}
+```
+
+### 2. MCP server (the override path)
 
 ```bash
 nit mcp
 ```
-
-That's a stdio MCP server. Add it to your assistant's MCP config. Example for Claude Code / any MCP-capable client:
 
 ```json
 {
@@ -73,121 +94,13 @@ That's a stdio MCP server. Add it to your assistant's MCP config. Example for Cl
 }
 ```
 
-The server auto-discovers the `.nit/` directory by walking up from `cwd` (same rule as git), so the client's working directory should be inside the repo.
-
-### The tool surface your agent gets
+The v2 MCP surface exposes exactly one tool:
 
 | Tool | Purpose |
 |---|---|
-| `nit.session.start` | Open a session for a new human ask. Returns `session_id`. |
-| `nit.session.append` | Add another human utterance to an ongoing session. |
-| `nit.record` | Append a provenance entry (human requirement or agent decision). |
-| `nit.confirm` | Elevate an agent decision with a verbatim human confirmation. |
-| `nit.explain` | Bottom-up: given a file line/range, return the provenance chain. |
-| `nit.find` | Top-down: substring search over entry text with filters. |
-| `nit.list` | Enumerate all entries anchored in a file. |
+| `nit.override` | Acknowledge a blocked edit against a previously reverted range and record justification. |
 
----
-
-## The mental model
-
-**Session** — bundles all provenance from one human query. Store the raw utterance verbatim; every human entry in the session must quote a substring of it.
-
-**Entry** — one provenance record. Entries form a tree per session:
-
-- **Top-level** entries are the human requirements extracted from the utterance. They're often unanchored (they describe the whole ask).
-- **Child** entries are agent decisions made while implementing the parent requirement. They're typically anchored to a code range.
-
-**Anchor** — a hybrid identifier for the code an entry refers to: file + line range + content hash + commit snapshot. Anchors survive edits via drift recovery; if the code disappears, the entry becomes `orphaned` rather than deleted.
-
-**Confirmation** — an agent proposal that a human explicitly approved (verbatim). Confirmed decisions outrank unconfirmed ones in status derivation and can't be silently overridden.
-
-**Decision log** — because entries are append-only, the sequence of entries touching a range forms a history: built → edited → reverted → re-edited. Status (`canonical` / `superseded` / `reverted`) is **derived at read time**, not written.
-
----
-
-## The write path your agent should follow
-
-Give your agent an instruction like this in its system prompt:
-
-> When a user gives you a coding ask, at the start of the turn call `nit.session.start` with the user's exact message as `raw_utterance`. Then call `nit.record` with `text_source: "verbatim"` for each distinct requirement, quoting the exact substring of the user's message.
->
-> As you make decisions while implementing (choosing an algorithm, adding a defensive check, deviating from an obvious approach), call `nit.record` with `text_source: "authored"`, `created_by.kind: "agent"`, and an anchor pointing at the specific lines you wrote. Parent the entry under the human requirement it serves.
->
-> Before writing code, call `nit.explain` on any range you're about to edit and `nit.find` for any concept you're about to introduce. If a prior decision has been reverted or superseded, don't re-do the reverted work — it exists in the log for a reason.
->
-> If the user explicitly approves one of your proposals (e.g. "yes, use sliding window"), call `nit.confirm` with the exact quote as `utterance_span`.
-
-### Session decisions
-
-Deciding whether a new user message starts a new session or appends to the current one is the agent's call. Reasonable heuristic:
-
-- **Append** (`session.append`) when the new message clearly continues the prior ask.
-- **New session** (`session.start`) when the topic shifts.
-
-Sessions are eternal — there is no `session.end`. A session id remains valid for `record`, `confirm`, and `append` indefinitely.
-
-### The verbatim invariant
-
-Human-authored entries (`created_by.kind: "human"`) MUST have `text_source: "verbatim"`, and `text` MUST be an exact substring of the session's utterance corpus (initial `raw_utterance` + everything appended via `session.append`). The server hard-rejects violations. This is what stops the agent from paraphrasing user intent and drifting away from what was actually asked.
-
-Agents (`created_by.kind: "agent"`) can write whatever justification they want with `text_source: "authored"`.
-
-### `created_by` is your responsibility
-
-The server doesn't infer identity. Every write must include `created_by: { kind, id }`. Populate:
-
-- `human.id` — from git config, your auth layer, or the user session.
-- `agent.id` — your model identifier (e.g. `claude-opus-4-7`).
-
-Missing or malformed `created_by` is hard-rejected.
-
----
-
-## The read path
-
-### Bottom-up: "why does this line exist?"
-
-```
-nit.explain({ file: "src/auth/login.ts", line_start: 42, line_end: 58 })
-```
-
-Returns the chain of entries whose anchors cover the range, with:
-
-- **status** (`canonical`, `superseded`, `reverted`) derived from the last N entries touching that region.
-- **confirmations** surfaced inline so the reader immediately sees which decisions carry human weight.
-- **parent walk** up to the top-level human requirement.
-
-Add `mode: "full"` to get the unfiltered decision log (useful for "what have we already tried here?").
-
-### Top-down: "what code implements this requirement?"
-
-```
-nit.find({ query: "rate limit" })
-```
-
-Substring match over entry text, plus optional filters: `author_kind`, `file`, `orphaned`. Returns matching entries with their anchors.
-
----
-
-## Storage layout
-
-```
-.nit/
-├── config.json              # committed team config
-├── config.local.json        # gitignored per-dev overrides
-├── sessions/
-│   └── sess_<ulid>.json     # one session record per file
-├── src/
-│   └── auth/
-│       └── login.ts.jsonl   # sidecar: one entry per line, mirrors source path
-├── unanchored/
-│   └── <session_id>.jsonl   # top-level entries without a file anchor
-├── index.db                 # gitignored, rebuildable SQLite index
-└── .lock                    # advisory single-writer lock
-```
-
-Everything in `.nit/` except `index.db`, `.lock`, and `config.local.json` is committed. Nits travel with branches and merge with normal git tooling (JSONL merges additively — both branches' new entries just land).
+Everything else (record/explain/find/list/confirm) is intentionally removed from the agent surface. Recording happens automatically via hooks; humans debug via `nit show` / `nit find`.
 
 ---
 
@@ -195,73 +108,72 @@ Everything in `.nit/` except `index.db`, `.lock`, and `config.local.json` is com
 
 | Command | Purpose |
 |---|---|
-| `nit init` | Bootstrap a repo. |
-| `nit explain <file>:<line>` | Human-facing wrapper over `nit.explain`. Add `--full` for the unfiltered log. |
-| `nit find <query>` | Substring search. `--author human|agent`, `--file <path>`, `--orphaned`, `--limit N`. |
-| `nit list <file>` | All entries anchored in a file. |
-| `nit recover <entry_id>` | For orphaned/drifted entries, show the original snippet alongside the current file state. Concrete tool for the "don't re-add this reverted code" workflow. |
-| `nit doctor [--strict]` | Health check: verbatim violations, dangling parents, cross-session parents, drift, orphans. `--strict` exits non-zero on any finding (for CI). |
-| `nit reindex` | Rebuild the SQLite index from sidecars. |
+| `nit init` | Bootstrap a repo. Validates tree-sitter bindings. |
+| `nit show <file>` | JSON dump of all entries for a file with their resolve status. |
+| `nit find <query>` | Substring search over all entry text. `--limit N`. |
+| `nit metrics [--since ISO]` | Summarize `.nit/metrics.jsonl` events (blocks, overrides, revert detections). |
+| `nit migrate` | Upgrade `.nit/` layout to the current `schema_version`. Idempotent. |
 | `nit mcp` | Start the MCP server (stdio). |
-
-**Direct writes from the CLI are intentionally not exposed.** All writes go through the MCP server so verbatim enforcement, session validation, and anchor stamping stay consistent.
+| `nit hook pre` / `nit hook post` | Hook entry points; called by Claude Code, not by hand. |
 
 ---
 
-## Recommended CI integration
+## Storage layout
 
-Add a check that runs after your normal test suite:
-
-```yaml
-- run: nit doctor --strict
+```
+.nit/
+├── config.json               # committed; { "schema_version": 1 }
+├── .gitignore                # local-only files below
+├── entries/
+│   └── src/auth/login.py.jsonl   # one entry per line, mirrors source path
+├── prompts/
+│   └── 2026/08/prm_<ulid>.json   # user turn text, keyed by prompt_id
+├── .current_prompt           # gitignored: active turn cookie
+├── .lock                     # gitignored: advisory single-writer lock
+└── metrics.jsonl             # gitignored: append-only telemetry
 ```
 
-That catches:
+---
 
-- Human entries whose text is no longer verbatim (someone hand-edited a sidecar).
-- Dangling `parent_id` / `supersedes` / `reverts` references (history rewrite left orphans).
-- Anchors that have drifted since the last commit (the post-commit hook was bypassed).
-- Cross-session parents (v1 forbids these).
+## The write path (automatic)
 
-Read-time behavior is lenient by design — nit surfaces problems but doesn't refuse to return data. `nit doctor --strict` is the enforcement point.
+1. Agent is about to Edit/Write a file.
+2. **Pre-hook** reads the last assistant message. If it lacks `<nit-rationale>...</nit-rationale>`, the edit is blocked with an actionable error. If the target range was previously reverted, the edit is blocked unless the message also has `<nit-override>...</nit-override>`.
+3. Edit proceeds.
+4. **Post-hook** creates a `decision` entry anchored to the enclosing Python def/class (via tree-sitter) or content hash, with the rationale as text. If the edit reintroduces content that was previously superseded, a `reverted` entry is also written.
+
+The agent never calls a nit tool during the write path — the harness owns it.
+
+## The read path (also automatic)
+
+When the agent reads a file with entries, a compact `[nit] provenance for <file>:` block is injected as `additional_context` into the tool result. Reverts rank first, then most recent decisions. Capped at ~500 tokens.
 
 ---
 
-## What's in v1 vs deferred
-
-**In v1:** verbatim invariant enforcement, session lifecycle, anchors with content-hash drift recovery, status derivation with confirmation precedence, post-commit hook (stamp / rename / delete / drift), MCP server, CLI, SQLite index, `nit doctor`.
-
-**Deferred to v2+ (see `requirements.md §12`):** symbol-aware anchors via tree-sitter, semantic/embedding search in `find`, `nit backfill` from git history, cross-session parenting and confirmations, signed entries and stronger trust model, multi-process MCP concurrency, sharding for repos beyond ~100k files / 1M entries.
-
-Anchoring in v1 uses **range + content hash** for every language; symbol-aware anchoring is not shipped, but the schema reserves `anchor.symbol` for when it lands.
-
----
-
-## Design principles worth internalizing
-
-- **Sparse.** Don't record a nit on every line. Record when a decision matters — when someone reading the code later would ask "why?" and not have an obvious answer.
-- **Verbatim, not paraphrased.** Human intent is captured as the user's actual words. Never paraphrase into a `human` entry.
-- **Append-only.** Nits are never edited or deleted. A change of mind is a new entry that supersedes or reverts the old one.
-- **Status is derived, not written.** No one sets `canonical`/`superseded`/`reverted`. The read path derives it from the log.
-- **Fail loudly on write, be lenient on read.** The MCP tools hard-reject invalid writes. The read tools surface degraded state (dangling, orphaned) rather than hiding it.
-
----
-
-## Tests + demo
+## Testing
 
 ```bash
-.venv/bin/pytest                  # 11 tests covering the write/read/hook paths
+pytest              # runs with coverage; fails if under 80%
+mypy                # strict type check on src/nit
 ```
 
-An end-to-end demo script lives at `/tmp/nit-demo/demo.py` (created by the earlier demo run) and walks through the full lifecycle: session → verbatim reject → agent record → confirm → commit + stamp → explain → find → supersede → drift → orphan → doctor.
+CI runs the same on 3.10 / 3.11 / 3.12 (see `.github/workflows/test.yml`).
 
 ---
 
-## Trust model (read this before shipping)
+## Design principles
 
-Nit does not authenticate or cryptographically sign entries. Any process that can invoke the MCP server can write entries claiming any `created_by`. Trust is delegated to:
+- **Harness-owned, not agent-owned.** Rationale/override enforcement lives in the hooks. The agent can't forget to call a tool because there's no tool to call.
+- **Sparse.** One entry per non-obvious decision. Not one per line.
+- **Append-only.** Never edit or delete entries. A change of mind is a new entry that supersedes the old one.
+- **Fail loudly on write, lenient on read.** Hooks block bad writes; injection and resolve degrade gracefully (drifted / orphaned).
+- **Bias to false negatives on revert detection.** Better to miss a revert than to false-positive and annoy the user.
 
-- The MCP client (responsible for supplying honest `created_by` — typically from git config for humans, model id for agents).
+---
+
+## Trust model
+
+Nit does not authenticate or sign entries. Any process that can invoke the hooks or MCP server can write entries. Trust is delegated to:
+
+- The harness (Claude Code) — supplies the assistant message text that gets parsed for rationale/override tags.
 - The repo's normal access controls (who can commit, who can push).
-
-This matches nit's role as a productivity tool inside a trusted developer workflow. Signed entries are a v2 concern.
